@@ -1,7 +1,9 @@
 package com.stopapps.app
 
 import com.stopapps.app.accessibility.AttemptSignal
+import com.stopapps.app.accessibility.AccessibilityState
 import com.stopapps.app.accessibility.AutomationPolicy
+import com.stopapps.app.accessibility.classifyAccessibility
 import com.stopapps.app.accessibility.NodeMatchers
 import com.stopapps.app.accessibility.PackageOutcome
 import com.stopapps.app.accessibility.Step
@@ -540,41 +542,6 @@ class StopAppsLogicTest {
         assertFalse(NodeMatchers.isForceStopId("com.android.settings:id/button1"))
     }
 
-    // ---------- RunSummary: marker round-trip ----------
-
-    @Test
-    fun runMarker_roundTrip() {
-        val marker = com.stopapps.app.ui.formatRunMarker(
-            stopped = 16, failed = 1, skipped = 2,
-            ramFreedBytes = 42L * 1_048_576L, durationMs = 11_000L, turbo = true
-        )
-        val s = com.stopapps.app.ui.parseRunSummary(marker)
-        assertEquals(16, s?.stopped)
-        assertEquals(1, s?.failed)
-        assertEquals(2, s?.skipped)
-        assertEquals(42L * 1_048_576L, s?.ramFreedBytes)
-        assertEquals(11_000L, s?.durationMs)
-        assertEquals(true, s?.turbo)
-    }
-
-    @Test
-    fun runMarker_legacyMarkerStillParses() {
-        // Markers written by older versions had no ram/duration/turbo fields.
-        val s = com.stopapps.app.ui.parseRunSummary("run finished: stopped=16 failed=0 skipped=0")
-        assertEquals(16, s?.stopped)
-        assertEquals(0, s?.failed)
-        assertEquals(0, s?.skipped)
-        assertEquals(0L, s?.ramFreedBytes)
-        assertEquals(0L, s?.durationMs)
-        assertEquals(false, s?.turbo)
-    }
-
-    @Test
-    fun runMarker_rejectsGarbage() {
-        assertEquals(null, com.stopapps.app.ui.parseRunSummary("hello world"))
-        assertEquals(null, com.stopapps.app.ui.parseRunSummary(""))
-    }
-
     // ---------- RAM delta honesty ----------
 
     @Test
@@ -610,16 +577,41 @@ class StopAppsLogicTest {
     // ---------- Run-finished UI state ----------
 
     @Test
-    fun runMarker_reactsExactlyOncePerMarker() {
-        val marker = "[dbg] run finished: stopped=3 failed=0 skipped=0"
-        assertTrue(com.stopapps.app.ui.shouldReactToRunMarker(marker, null))
-        // Dismissing the card does not re-trigger: same marker, already seen.
-        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(marker, marker))
-        // No marker (log cleared for a new run) never reacts.
-        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(null, marker))
-        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(null, null))
-        // Identical repeat result after a clear counts as new again.
-        assertTrue(com.stopapps.app.ui.shouldReactToRunMarker(marker, null))
+    fun accessibilityState_classification() {
+        assertEquals(
+            AccessibilityState.CONNECTED,
+            classifyAccessibility(enabled = true, connected = true)
+        )
+        // Enabled in Settings but the phone killed it: the recovery state.
+        assertEquals(
+            AccessibilityState.ENABLED_NOT_CONNECTED,
+            classifyAccessibility(enabled = true, connected = false)
+        )
+        assertEquals(
+            AccessibilityState.DISABLED,
+            classifyAccessibility(enabled = false, connected = false)
+        )
+        // A live instance wins even if a settings read lags behind.
+        assertEquals(
+            AccessibilityState.CONNECTED,
+            classifyAccessibility(enabled = false, connected = true)
+        )
+    }
+
+    @Test
+    fun runOutcome_reactsExactlyOncePerRun() {
+        // First finished run (sequence 1, nothing seen yet) reacts.
+        assertTrue(com.stopapps.app.ui.shouldReactToRunOutcome(1L, 0L))
+        // Dismissing the card does not re-trigger: same sequence, seen.
+        assertFalse(com.stopapps.app.ui.shouldReactToRunOutcome(1L, 1L))
+        // No run yet (null outcome) never reacts.
+        assertFalse(com.stopapps.app.ui.shouldReactToRunOutcome(null, 0L))
+        assertFalse(com.stopapps.app.ui.shouldReactToRunOutcome(null, 3L))
+        // A repeat run with identical numbers has a higher sequence and
+        // counts as new again.
+        assertTrue(com.stopapps.app.ui.shouldReactToRunOutcome(2L, 1L))
+        // A stale outcome never re-reacts.
+        assertFalse(com.stopapps.app.ui.shouldReactToRunOutcome(1L, 2L))
     }
 
     @Test

@@ -32,9 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -52,7 +50,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -62,7 +59,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -112,23 +108,12 @@ fun HomeScreen(
     val progress by vm.progress.collectAsState()
     val hasUsage by vm.hasUsageAccess.collectAsState()
     val a11y by vm.a11yEnabled.collectAsState()
+    val a11yState by vm.a11yState.collectAsState()
+    val batteryExempt by vm.batteryExempt.collectAsState()
     val query by vm.query.collectAsState()
-    val logVersion by vm.logVersion.collectAsState()
     val lastSummary by vm.lastSummary.collectAsState()
-    val toastMsg by vm.toastMsg.collectAsState()
-    val logLineCount by vm.logLines.collectAsState()
-    var showLog by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(AppFilter.RUNNING) }
     var showDisclosure by rememberSaveable { mutableStateOf(false) }
-
-    // One-shot toast for diagnostics export results. In a LaunchedEffect,
-    // not the composition body, so recompositions cannot show it twice.
-    LaunchedEffect(toastMsg) {
-        toastMsg?.let { msg ->
-            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-            vm.consumeToast()
-        }
-    }
 
     fun openAccessibilitySettings() {
         try {
@@ -163,9 +148,6 @@ fun HomeScreen(
                     e.packageName.contains(query, ignoreCase = true))
         }
     }
-    @Suppress("UNUSED_VARIABLE")
-    val logTick = logVersion
-    val logLines = remember(logTick) { vm.logLines() }
     val versionName = remember {
         try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
@@ -227,16 +209,28 @@ fun HomeScreen(
                 item { SectionHeader(stringResource(R.string.section_memory)) }
                 item { RamCard(ram = ram) }
 
+                // ---- service stopped by the phone: recovery banner ----
+                if (a11yState ==
+                    com.stopapps.app.accessibility.AccessibilityState.ENABLED_NOT_CONNECTED
+                ) {
+                    item { Spacer(Modifier.height(16.dp)) }
+                    item {
+                        ServiceStoppedCard(onReEnable = { showDisclosure = true })
+                    }
+                }
+
                 // ---- setup checklist ----
-                if (!hasUsage || !a11y) {
+                if (!hasUsage || !a11y || !batteryExempt) {
                     item { Spacer(Modifier.height(16.dp)) }
                     item { SectionHeader(stringResource(R.string.section_setup)) }
                     item {
                         SetupCard(
                             hasUsage = hasUsage,
                             a11y = a11y,
+                            batteryExempt = batteryExempt,
                             onGrantUsage = { vm.openUsageSettings() },
-                            onOpenA11y = { showDisclosure = true }
+                            onOpenA11y = { showDisclosure = true },
+                            onOpenBattery = { vm.openBatterySettings() }
                         )
                     }
                 }
@@ -271,33 +265,6 @@ fun HomeScreen(
                         ResultCard(
                             summary = lastSummary!!,
                             onDismiss = vm::clearSummary
-                        )
-                    }
-                }
-
-                // ---- diagnostics ----
-                if (logLines.isNotEmpty() || running) {
-                    item { Spacer(Modifier.height(16.dp)) }
-                    item { SectionHeader(stringResource(R.string.section_diagnostics)) }
-                    item {
-                        LogPanel(
-                            lines = logLines,
-                            expanded = showLog,
-                            onToggle = { showLog = !showLog },
-                            persistentCount = logLineCount,
-                            onDownload = vm::downloadLog,
-                            onShare = {
-                                try {
-                                    vm.shareLogIntent()?.let {
-                                        context.startActivity(
-                                            Intent.createChooser(it, "Share diagnostics log").apply {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        )
-                                    }
-                                } catch (_: Exception) {
-                                }
-                            }
                         )
                     }
                 }
@@ -652,8 +619,10 @@ private fun RamCard(ram: com.stopapps.app.data.RamInfo?) {
 private fun SetupCard(
     hasUsage: Boolean,
     a11y: Boolean,
+    batteryExempt: Boolean,
     onGrantUsage: () -> Unit,
-    onOpenA11y: () -> Unit
+    onOpenA11y: () -> Unit,
+    onOpenBattery: () -> Unit
 ) {
     GroupSurface {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -673,6 +642,57 @@ private fun SetupCard(
                 actionText = stringResource(R.string.open_settings),
                 onAction = onOpenA11y
             )
+            SetupRow(
+                done = batteryExempt,
+                text = stringResource(R.string.setup_battery),
+                actionText = stringResource(R.string.setup_battery_action),
+                onAction = onOpenBattery
+            )
+            if (!batteryExempt || !a11y) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    stringResource(R.string.setup_keep_alive_title),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    stringResource(R.string.setup_keep_alive_steps),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Shown when the service is enabled in Settings but no live instance is
+ * connected — the phone killed it. One tap back to accessibility
+ * settings (through the disclosure flow) instead of silent failures.
+ */
+@Composable
+private fun ServiceStoppedCard(onReEnable: () -> Unit) {
+    GroupSurface {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    stringResource(R.string.a11y_stopped_title),
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            Text(
+                stringResource(R.string.a11y_stopped_text),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Button(onClick = onReEnable, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.a11y_stopped_action))
+            }
         }
     }
 }
@@ -933,95 +953,6 @@ private fun ResultStat(value: String, label: String) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    }
-}
-
-@Composable
-private fun LogPanel(
-    lines: List<String>,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-    persistentCount: Long,
-    onDownload: () -> Unit,
-    onShare: () -> Unit
-) {
-    GroupSurface {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .clickable(onClick = onToggle)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        stringResource(R.string.run_log, lines.size),
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                    Text(
-                        stringResource(R.string.diagnostics_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (persistentCount > 0) {
-                        Text(
-                            stringResource(R.string.diagnostics_saved, persistentCount),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Icon(
-                    if (expanded) Icons.Filled.KeyboardArrowUp
-                    else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onDownload,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) {
-                    Text(stringResource(R.string.diagnostics_download))
-                }
-                OutlinedButton(
-                    onClick = onShare,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                ) {
-                    Text(stringResource(R.string.diagnostics_share))
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            if (expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 16.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    for (line in lines.takeLast(60)) {
-                        Text(
-                            line,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 

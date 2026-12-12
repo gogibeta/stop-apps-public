@@ -10,18 +10,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.stopapps.app.MainActivity
 import com.stopapps.app.R
+import com.stopapps.app.accessibility.AccessibilityState
 import com.stopapps.app.accessibility.ForceStopEngine
 import com.stopapps.app.accessibility.ForceStopEngineHolder
 import com.stopapps.app.accessibility.StopAccessService
-import com.stopapps.app.data.FileLogger
-import com.stopapps.app.data.FileLog
 import com.stopapps.app.data.PrefsStore
 import com.stopapps.app.ui.formatBytes
-import com.stopapps.app.ui.formatRunMarker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -81,10 +78,6 @@ class StopRunnerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        FileLogger.log(
-            "service", "onStartCommand",
-            data = mapOf("action" to (intent?.action ?: "null"))
-        )
         when (intent?.action) {
             ACTION_CANCEL -> {
                 if (engine?.running == true) {
@@ -108,13 +101,28 @@ class StopRunnerService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                if (!StopAccessService.isEnabled(this)) {
-                    notifySummary(
-                        getString(R.string.notif_accessibility_needed_title),
-                        getString(R.string.notif_accessibility_needed_text)
-                    )
-                    stopSelf()
-                    return START_NOT_STICKY
+                when (StopAccessService.state(this)) {
+                    AccessibilityState.DISABLED -> {
+                        notifySummary(
+                            getString(R.string.notif_accessibility_needed_title),
+                            getString(R.string.notif_accessibility_needed_text)
+                        )
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                    AccessibilityState.ENABLED_NOT_CONNECTED -> {
+                        // Enabled in Settings but the phone killed it:
+                        // say so plainly instead of starting a dead run.
+                        notifySummary(
+                            getString(R.string.notif_service_stopped_title),
+                            getString(
+                                R.string.notif_service_stopped_text, 0
+                            )
+                        )
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
+                    AccessibilityState.CONNECTED -> Unit
                 }
                 startAsForeground(getString(R.string.notif_starting))
                 beginRun(packages, turbo)
@@ -132,10 +140,6 @@ class StopRunnerService : Service() {
         // running-app detection window).
         var genuineRun = false
         val started = eng.start(packages, turbo, object : ForceStopEngine.Listener {
-            override fun onLog(line: String) {
-                RunLog.append(line)
-            }
-
             override fun onProgress(done: Int, total: Int, currentPackage: String?) {
                 updateProgress(done, total, currentPackage)
             }
@@ -144,10 +148,11 @@ class StopRunnerService : Service() {
                 // Run over: drop the progress overlay.
                 RunProgress.clear()
                 scope.launch {
-                    // Persist learning FIRST, before the completion marker:
-                    // the UI reloads the list when it sees the marker, and
-                    // learned-invalid apps must already be recorded or they
-                    // would briefly resurrect in the Running list.
+                    // Persist learning FIRST, before publishing the run
+                    // outcome: the UI reloads the list when it sees the
+                    // outcome, and learned-invalid apps must already be
+                    // recorded or they would briefly resurrect in the
+                    // Running list.
                     // Packages the engine marked invalid (disabled
                     // "Force stop", reference `INVALID_PACK`) stay hidden
                     // from the running list until usage events
@@ -162,40 +167,36 @@ class StopRunnerService : Service() {
                         } catch (_: Exception) {
                         }
                     }
-                    FileLogger.log(
-                        "service", "run finished",
-                        data = mapOf(
-                            "stopped" to result.stopped.size.toString(),
-                            "failed" to result.failed.size.toString(),
-                            "skipped" to result.skipped.size.toString(),
-                            "invalid" to result.invalid.size.toString(),
-                            "cancelled" to result.cancelled.toString(),
-                            "ram_freed_mb" to (result.ramFreedBytes / 1_048_576L).toString(),
-                            "duration_s" to (result.durationMs / 1000L).toString()
-                        )
-                    )
                     if (!result.cancelled) {
-                        val text = getString(
-                            R.string.notif_done_text,
-                            result.stopped.size,
-                            result.failed.size,
-                            result.skipped.size,
-                            formatBytes(result.ramFreedBytes)
-                        )
-                        notifySummary(getString(R.string.notif_done_title), text)
-                        // Machine-readable completion marker for the UI card
-                        // and logcat-based testing. Appended only after
-                        // persistence above, and never for a cancelled run
-                        // (no success card for a run the user stopped).
-                        RunLog.append(
-                            "[dbg] " + formatRunMarker(
+                        if (result.serviceLost) {
+                            notifySummary(
+                                getString(R.string.notif_service_stopped_title),
+                                getString(
+                                    R.string.notif_service_stopped_text,
+                                    result.stopped.size
+                                )
+                            )
+                        } else {
+                            val text = getString(
+                                R.string.notif_done_text,
                                 result.stopped.size,
                                 result.failed.size,
                                 result.skipped.size,
-                                result.ramFreedBytes,
-                                result.durationMs,
-                                turbo
+                                formatBytes(result.ramFreedBytes)
                             )
+                            notifySummary(getString(R.string.notif_done_title), text)
+                        }
+                        // Publish the outcome for the UI result card and
+                        // list auto-refresh. Only after persistence above,
+                        // and never for a cancelled run (no success card
+                        // for a run the user stopped).
+                        RunOutcome.publish(
+                            stopped = result.stopped.size,
+                            failed = result.failed.size,
+                            skipped = result.skipped.size,
+                            ramFreedBytes = result.ramFreedBytes,
+                            durationMs = result.durationMs,
+                            turbo = turbo
                         )
                     }
                     // Return the user to the app. After the last OK click we are
@@ -211,11 +212,12 @@ class StopRunnerService : Service() {
                     // the user stuck on the Settings screen.
                     try {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                            kotlinx.coroutines.delay(800) // let the last OK click land
+                            // Let the last OK click land before BACK.
+                            kotlinx.coroutines.delay(if (turbo) 400 else 800)
                             val svc = StopAccessService.instance
                             if (svc != null) {
                                 svc.pressBack()
-                                kotlinx.coroutines.delay(600)
+                                kotlinx.coroutines.delay(if (turbo) 400 else 600)
                             }
                             try {
                                 val home = Intent(applicationContext, MainActivity::class.java)
@@ -224,17 +226,14 @@ class StopRunnerService : Service() {
                                             Intent.FLAG_ACTIVITY_CLEAR_TOP
                                     )
                                 startActivity(home)
-                                FileLogger.log("service", "returned to MainActivity after run")
-                            } catch (e: Exception) {
-                                FileLogger.logException("service", "return to MainActivity", e)
+                            } catch (_: Exception) {
                             }
                         }
-                    } catch (e: Exception) {
-                        FileLogger.logException("service", "return-to-app", e)
+                    } catch (_: Exception) {
                     }
                     // Keep the summary visible briefly, then stop.
                     try {
-                        kotlinx.coroutines.delay(4000)
+                        kotlinx.coroutines.delay(if (turbo) 1500 else 4000)
                     } catch (_: Exception) {
                     }
                     engine = null
@@ -372,51 +371,5 @@ class StopRunnerService : Service() {
         RunProgress.clear()
         scope.cancel()
         super.onDestroy()
-    }
-}
-
-/** In-memory ring buffer of the current/last run's log lines for the UI. */
-object RunLog {
-    private const val MAX = 400
-    private val lock = Any()
-    private val lines = ArrayDeque<String>()
-
-    @Volatile
-    var version: Long = 0
-        private set
-
-    fun append(line: String) {
-        // Mirror every run-log line (including [dbg] engine diagnostics) to
-        // logcat so `adb logcat` captures the full automation trace.
-        try {
-            Log.d("StopApps", line)
-        } catch (_: Exception) {
-        }
-        // …and to the persistent log.json so the whole history survives
-        // app restarts and can be downloaded from the app.
-        try {
-            FileLogger.log("run", line)
-        } catch (_: Exception) {
-        }
-        // …and to the diag runlog-*.txt in the app's external files dir so
-        // the user can pull the full trace off the phone without adb.
-        try {
-            FileLog.append(line)
-        } catch (_: Exception) {
-        }
-        synchronized(lock) {
-            lines.addLast(line)
-            while (lines.size > MAX) lines.removeFirst()
-            version++
-        }
-    }
-
-    fun snapshot(): List<String> = synchronized(lock) { lines.toList() }
-
-    fun clear() {
-        synchronized(lock) {
-            lines.clear()
-            version++
-        }
     }
 }

@@ -7,8 +7,8 @@ import android.net.Uri
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.stopapps.app.data.FileLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,7 +17,6 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -70,7 +69,6 @@ import kotlinx.coroutines.withTimeout
 class ForceStopEngine(private val appContext: Context) {
 
     interface Listener {
-        fun onLog(line: String)
         fun onProgress(done: Int, total: Int, currentPackage: String?)
         fun onFinished(result: RunResult)
     }
@@ -90,7 +88,14 @@ class ForceStopEngine(private val appContext: Context) {
         /** Wall-clock time the run took, in milliseconds. */
         val durationMs: Long = 0L,
         /** True when the user cancelled; lists hold partial results. */
-        val cancelled: Boolean = false
+        val cancelled: Boolean = false,
+        /**
+         * True when the run aborted because the accessibility service
+         * died and never rebound (phone killed/disabled it). Remaining
+         * packages are counted as failed; the UI shows a re-enable
+         * banner instead of pretending the run completed normally.
+         */
+        val serviceLost: Boolean = false
     )
 
     private enum class Stage { IDLE, WAIT_FORCE_STOP, WAIT_CONFIRM }
@@ -103,7 +108,17 @@ class ForceStopEngine(private val appContext: Context) {
     var currentPackage: String? = null
         private set
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // Crash-proof: an uncaught exception in any engine coroutine would
+    // crash the process, which tears down the accessibility service and
+    // forces the user to re-enable it manually. The handler is the last
+    // line of defense; runQueue also catches and reports partial results.
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, _ ->
+            running = false
+            currentPackage = null
+            stage = Stage.IDLE
+        }
+    )
     private var job: kotlinx.coroutines.Job? = null
     private var listener: Listener? = null
     private var turbo = false
@@ -154,24 +169,15 @@ class ForceStopEngine(private val appContext: Context) {
     // ------------------------------------------------------------------ run
 
     /**
-     * Starts a run. Returns false (and reports the failure through
-     * [listener]) when the accessibility service is not connected, so the
-     * caller can tell the user what to do instead of hanging on a dead run.
+     * Starts a run. Returns false when the accessibility service is not
+     * connected (the failure is still reported through
+     * [Listener.onFinished] with every package failed), so the caller can
+     * tell the user what to do instead of hanging on a dead run.
      */
     fun start(packages: List<String>, turbo: Boolean, listener: Listener): Boolean {
         if (running) return true
         val service = StopAccessService.instance
-        FileLogger.log(
-            "engine", "start requested",
-            data = mapOf(
-                "packages" to packages.size.toString(),
-                "turbo" to turbo.toString(),
-                "service_connected" to (service != null).toString(),
-                "miui" to miui.toString()
-            )
-        )
         if (service == null) {
-            listener.onLog("Accessibility service is enabled but not connected yet. Please wait a moment and try again.")
             listener.onFinished(RunResult(emptyList(), packages.toList(), emptyList()))
             return false
         }
@@ -213,51 +219,82 @@ class ForceStopEngine(private val appContext: Context) {
         val failed = mutableListOf<String>()
         val skipped = mutableListOf<String>()
         val invalid = mutableListOf<String>()
-        for ((index, pkg) in queue.withIndex()) {
-            if (!running || generation != runGeneration) break
-            targetPkg = pkg
-            currentPackage = pkg
-            listener?.onProgress(index, queue.size, pkg)
-            listener?.onLog("# ${index + 1}/${queue.size} ${appLabel(pkg)}")
-            val (outcome, markInvalid) = stopOnePackage(pkg, generation)
-            // Superseded by a newer run while this package was in flight:
-            // report nothing and touch no shared state.
-            if (generation != runGeneration) return
-            if (markInvalid) invalid += pkg
-            // Cancelled mid-attempt: the in-flight package neither stopped
-            // nor failed — don't count it either way.
-            if (generation == cancelledGeneration) break
-            when (outcome) {
-                PackageOutcome.STOPPED -> {
-                    stopped += pkg
-                    listener?.onLog("Stopped ${appLabel(pkg)}")
+        var serviceLost = false
+        var nextIndex = 0
+        try {
+            for ((index, pkg) in queue.withIndex()) {
+                nextIndex = index
+                if (!running || generation != runGeneration) break
+                // Service died between packages (no attempt in flight to
+                // notice): wait once for a rebind, else abort the run
+                // gracefully instead of grinding through every remaining
+                // package with 8 s timeouts against a dead service.
+                if (StopAccessService.instance == null) {
+                    if (!awaitRebind(generation)) {
+                        serviceLost = true
+                        failed += queue.subList(index, queue.size)
+                        nextIndex = queue.size
+                        break
+                    }
+                    if (!running || generation != runGeneration) break
                 }
-                PackageOutcome.SKIPPED -> {
-                    skipped += pkg
-                    listener?.onLog("Skipped ${appLabel(pkg)}")
+                targetPkg = pkg
+                currentPackage = pkg
+                safeOnProgress(index, queue.size, pkg)
+                val attempt = stopOnePackage(pkg, generation)
+                // Superseded by a newer run while this package was in
+                // flight: report nothing and touch no shared state.
+                if (generation != runGeneration) return
+                if (attempt.markInvalid) invalid += pkg
+                // Cancelled mid-attempt: the in-flight package neither
+                // stopped nor failed — don't count it either way.
+                if (generation == cancelledGeneration) break
+                when (attempt.outcome) {
+                    PackageOutcome.STOPPED -> stopped += pkg
+                    PackageOutcome.SKIPPED -> skipped += pkg
+                    PackageOutcome.FAILED -> failed += pkg
                 }
-                PackageOutcome.FAILED -> {
-                    failed += pkg
-                    listener?.onLog("Could not stop ${appLabel(pkg)}")
-                }
-            }
-            currentPackage = null
-            if (running && generation == runGeneration && index < queue.size - 1) {
-                val delayMs = AutomationPolicy.interDelayMs(turbo)
-                FileLogger.log("engine", "inter-package delay ${delayMs}ms before ${queue[index + 1]}")
-                try {
-                    delay(delayMs)
-                } catch (_: CancellationException) {
-                    // Cancel during the pause: fall through and report the
-                    // partial result as cancelled, exactly like a cancel
-                    // during an attempt.
+                nextIndex = index + 1
+                if (attempt.serviceLost) {
+                    // Service died and never rebound: count everything
+                    // not yet attempted as failed and finish now.
+                    serviceLost = true
+                    failed += queue.subList(index + 1, queue.size)
+                    nextIndex = queue.size
                     break
                 }
+                currentPackage = null
+                if (running && generation == runGeneration && index < queue.size - 1) {
+                    val delayMs = AutomationPolicy.interDelayMs(turbo)
+                    // Turbo: no pause at all — skip the delay call instead
+                    // of yielding to the looper for delay(0).
+                    if (delayMs > 0) {
+                        try {
+                            delay(delayMs)
+                        } catch (_: CancellationException) {
+                            // Cancel during the pause: fall through and
+                            // report the partial result as cancelled,
+                            // exactly like a cancel during an attempt.
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            // Job cancelled (user cancel path reports below via the
+            // cancelled-generation flag); never let it escape as a crash.
+            if (generation != cancelledGeneration) throw e
+        } catch (_: Exception) {
+            // Crash-proof: an unexpected engine failure must finish the
+            // run with partial results, never crash the process (which
+            // would kill the accessibility service).
+            if (generation == runGeneration && nextIndex < queue.size) {
+                failed += queue.subList(nextIndex, queue.size)
             }
         }
         if (generation != runGeneration) return
         val cancelled = generation == cancelledGeneration
-        if (!cancelled) listener?.onProgress(queue.size, queue.size, null)
+        if (!cancelled) safeOnProgress(queue.size, queue.size, null)
         // Let the system actually reclaim the stopped processes before the
         // after-reading; measuring in the same instant as the last OK tap
         // systematically undercounts. Same in both modes.
@@ -274,20 +311,54 @@ class ForceStopEngine(private val appContext: Context) {
             totalRam = totalMemBytes()
         )
         val durationMs = System.currentTimeMillis() - t0
-        FileLogger.log(
-            "engine", "run finished",
-            data = mapOf(
-                "ram_freed_mb" to (ramFreed / 1_048_576L).toString(),
-                "duration_s" to (durationMs / 1000L).toString()
-            )
-        )
         // Mark not-running before the callback so an immediate second run
         // is never refused as "already running".
         running = false
         currentPackage = null
-        listener?.onFinished(
-            RunResult(stopped, failed, skipped, invalid, ramFreed, durationMs, cancelled)
+        safeOnFinished(
+            RunResult(
+                stopped, failed, skipped, invalid, ramFreed, durationMs,
+                cancelled, serviceLost
+            )
         )
+    }
+
+    /** Listener callbacks must never throw back into the engine. */
+    private fun safeOnProgress(done: Int, total: Int, currentPackage: String?) {
+        try {
+            listener?.onProgress(done, total, currentPackage)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun safeOnFinished(result: RunResult) {
+        try {
+            listener?.onFinished(result)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Bounded wait for the accessibility service to rebind after it died
+     * between packages. Returns true when a live instance is back.
+     */
+    private suspend fun awaitRebind(generation: Int): Boolean {
+        if (StopAccessService.instance != null) return true
+        val signal = CompletableDeferred<Unit>()
+        rebindSignal = signal
+        // It may have rebound between the check and arming the signal.
+        if (StopAccessService.instance != null) {
+            rebindSignal = null
+            return true
+        }
+        val rebound = try {
+            withTimeout(REBIND_WAIT_MS) { signal.await() }
+            true
+        } catch (_: TimeoutCancellationException) {
+            false
+        }
+        if (generation == runGeneration) rebindSignal = null
+        return rebound && StopAccessService.instance != null
     }
 
     /** Current device available RAM in bytes, or 0 when unreadable. */
@@ -329,8 +400,6 @@ class ForceStopEngine(private val appContext: Context) {
     fun onServiceUnbound() {
         val s = attemptSignal
         if (!running || s == null || s.isCompleted) return
-        FileLogger.log("engine", "service unbound mid-run, waiting for rebind")
-        listener?.onLog("  [dbg] service unbound mid-run, waiting for rebind")
         rebindSignal = CompletableDeferred()
         s.complete(AttemptSignal.SERVICE_LOST)
     }
@@ -346,21 +415,26 @@ class ForceStopEngine(private val appContext: Context) {
 
     // ------------------------------------------------------------ one package
 
+    /** Result of one package attempt. */
+    private data class Attempt(
+        val outcome: PackageOutcome,
+        /** Record as invalid (disabled Force-stop button; see below). */
+        val markInvalid: Boolean = false,
+        /** Service died and never rebound: abort the whole run. */
+        val serviceLost: Boolean = false
+    )
+
     /**
-     * Stops one package. Returns the outcome plus whether the package must be
-     * recorded as invalid (reference `INVALID_PACK`): a disabled
-     * "Force stop" button means there is nothing to stop, so the package is
-     * hidden from the running list until usage events rehabilitate it.
-     * Applies on all OEMs (vivo, MIUI, ...).
+     * Stops one package. A disabled "Force stop" button means there is
+     * nothing to stop, so the package is recorded as invalid (reference
+     * `INVALID_PACK`), skipped, and hidden from the running list until
+     * usage events rehabilitate it. Applies on all OEMs (vivo, MIUI, ...).
      */
-    private suspend fun stopOnePackage(
-        pkg: String,
-        generation: Int
-    ): Pair<PackageOutcome, Boolean> {
+    private suspend fun stopOnePackage(pkg: String, generation: Int): Attempt {
         var retried = false
         var invalid = false
         while (true) {
-            if (!running || generation != runGeneration) return PackageOutcome.FAILED to false
+            if (!running || generation != runGeneration) return Attempt(PackageOutcome.FAILED)
             stage = Stage.WAIT_FORCE_STOP
             attemptSignal = CompletableDeferred()
             openAppDetails(pkg)
@@ -371,67 +445,40 @@ class ForceStopEngine(private val appContext: Context) {
             } catch (_: TimeoutCancellationException) {
                 AttemptSignal.TIMEOUT
             } catch (_: CancellationException) {
-                return PackageOutcome.FAILED to false
+                return Attempt(PackageOutcome.FAILED)
             }
             if (signal == AttemptSignal.FORCE_STOP_DISABLED) invalid = true
-            FileLogger.log(
-                "engine", "attempt signal for $pkg",
-                data = mapOf(
-                    "signal" to signal.toString(),
-                    "retried" to retried.toString()
-                )
-            )
             if (signal == AttemptSignal.SERVICE_LOST) {
                 // The accessibility service was torn down mid-attempt
                 // (vivo battery management). Wait for the rebind, then
                 // restart this package's attempt from scratch.
-                val rs = rebindSignal
-                val rebound = if (rs == null) {
-                    false
-                } else try {
-                    withTimeout(REBIND_WAIT_MS) { rs.await() }
-                    true
-                } catch (_: TimeoutCancellationException) {
-                    false
+                // onServiceUnbound arms rebindSignal when it interrupts
+                // an attempt; when SERVICE_LOST came from openAppDetails
+                // finding no live instance, arm the wait here instead.
+                val rebound = try {
+                    awaitRebind(generation)
                 } catch (_: CancellationException) {
-                    return PackageOutcome.FAILED to false
+                    return Attempt(PackageOutcome.FAILED)
                 }
-                if (generation == runGeneration) rebindSignal = null
                 if (rebound && running && generation == runGeneration) {
-                    listener?.onLog("  [dbg] service rebound, retrying ${appLabel(pkg)}")
-                    FileLogger.log("engine", "service rebound, retrying $pkg")
                     retried = true
                     handledWindowIds.clear()
                     continue
                 }
-                listener?.onLog("  [dbg] service did not rebind in time, failing ${appLabel(pkg)}")
-                FileLogger.log(
-                    "engine", "service rebind timed out",
-                    data = mapOf("pkg" to pkg)
-                )
-                return PackageOutcome.FAILED to false
+                // Never rebound and still no live instance: the phone
+                // killed/disabled the service for good. Abort the run
+                // gracefully (caller counts the rest as failed and the
+                // UI shows the re-enable banner) instead of timing out
+                // on every remaining package.
+                val lost = StopAccessService.instance == null &&
+                    generation != cancelledGeneration
+                return Attempt(PackageOutcome.FAILED, serviceLost = lost)
             }
             when (val step = nextStep(signal, retried, miui)) {
                 is Step.Terminal -> {
-                    if (step.outcome != PackageOutcome.STOPPED) {
-                        listener?.onLog("  [dbg] giving up on ${appLabel(pkg)} (signal=$signal)")
-                    }
-                    FileLogger.log(
-                        "engine", "package terminal",
-                        data = mapOf(
-                            "pkg" to pkg,
-                            "outcome" to step.outcome.toString(),
-                            "signal" to signal.toString()
-                        )
-                    )
-                    return step.outcome to invalid
+                    return Attempt(step.outcome, markInvalid = invalid)
                 }
                 Step.Retry -> {
-                    listener?.onLog("  [dbg] retrying ${appLabel(pkg)} (signal=$signal)")
-                    FileLogger.log(
-                        "engine", "retrying $pkg",
-                        data = mapOf("signal" to signal.toString(), "clearing_handled_windows" to handledWindowIds.size.toString())
-                    )
                     retried = true
                     // The reopened App info screen may reuse the previous
                     // window (CLEAR_TOP): without clearing, its events would
@@ -460,20 +507,17 @@ class ForceStopEngine(private val appContext: Context) {
         // through the system-bound accessibility service does not have
         // this problem.
         val service = StopAccessService.instance
-        var usedService = false
+        if (service == null) {
+            // Died between the queue check and here: report SERVICE_LOST
+            // so the run waits for a rebind / aborts gracefully. A
+            // background startActivity from our own context would be
+            // silently dropped and burn the full attempt timeout.
+            completeAttempt(AttemptSignal.SERVICE_LOST)
+            return
+        }
         try {
-            if (service != null) {
-                service.startActivityForAutomation(intent)
-                usedService = true
-            } else {
-                appContext.startActivity(intent)
-            }
-            FileLogger.log(
-                "engine", "App info opened for $pkg",
-                data = mapOf("via_a11y_service" to usedService.toString())
-            )
-        } catch (e: Exception) {
-            FileLogger.logException("engine", "openAppDetails($pkg)", e)
+            service.startActivityForAutomation(intent)
+        } catch (_: Exception) {
             attemptSignal?.complete(AttemptSignal.TIMEOUT)
         }
     }
@@ -503,26 +547,7 @@ class ForceStopEngine(private val appContext: Context) {
             type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
         val eventPkg = event.packageName?.toString() ?: return
-        // Trace every monitored event: this is what diagnoses "nothing
-        // happens" stalls — the log shows whether Settings events arrive
-        // at all, and in which stage they are dropped.
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val cls = try { event.className?.toString() } catch (_: Exception) { null }
-            FileLogger.log(
-                "engine", "window-state-changed",
-                data = mapOf(
-                    "pkg" to eventPkg,
-                    "class" to (cls ?: "?"),
-                    "stage" to stage.toString()
-                )
-            )
-        }
-        if (!isSettingsHost(eventPkg)) {
-            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                FileLogger.log("engine", "ignoring non-Settings host: $eventPkg", level = "DEBUG")
-            }
-            return
-        }
+        if (!isSettingsHost(eventPkg)) return
         // Like the reference: only the event's own source node, which must
         // be a container from a real window. Leaf sources (a single
         // TextView etc.) cannot contain the button and are dropped.
@@ -556,7 +581,6 @@ class ForceStopEngine(private val appContext: Context) {
         val service = StopAccessService.instance ?: return
         val button = findForceStopButton(root, eventPkg)
         if (button == null) {
-            listener?.onLog("  [dbg] app-info shown but Force-stop button not found in event tree")
             completeAttempt(AttemptSignal.FORCE_STOP_MISSING)
             return
         }
@@ -573,42 +597,24 @@ class ForceStopEngine(private val appContext: Context) {
                 // hidden from the running list until usage events show the
                 // user launched it again. One reopen-and-retry first, in
                 // case the button state was transient.
-                listener?.onLog("  [dbg] Force-stop button found but DISABLED (miui=$miui)")
                 completeAttempt(AttemptSignal.FORCE_STOP_DISABLED)
                 return
             }
-            listener?.onLog("  [dbg] Force-stop button found, clicking")
             // Content-change events are part of the static XML mask, so the
             // confirmation dialog is observed the moment it appears — no
             // runtime toggle needed (runtime toggles unbind the service).
             val generation = runGeneration
-            scope.launch {
-                delay(AutomationPolicy.preForceStopDelayMs(turbo))
-                // Cancelled (or superseded by a newer run) during the
-                // pre-click delay: do not click, and do not touch the
-                // newer run's stage.
-                if (!running || generation != runGeneration) {
-                    try { button.recycle() } catch (_: Exception) {}
-                    return@launch
+            val delayMs = AutomationPolicy.preForceStopDelayMs(turbo)
+            if (delayMs <= 0L) {
+                // Turbo: we are already on the main thread inside the
+                // event callback. Click inline instead of paying a
+                // launch + delay(0) + withContext looper round-trip.
+                clickForceStop(button, generation)
+            } else {
+                scope.launch {
+                    delay(delayMs)
+                    clickForceStop(button, generation)
                 }
-                val clickResult = try {
-                    withContext(Dispatchers.Main) {
-                        button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    }
-                } catch (_: Exception) {
-                    false
-                } finally {
-                    try {
-                        button.recycle()
-                    } catch (_: Exception) {
-                    }
-                }
-                listener?.onLog("  [dbg] Force-stop click dispatched, result=$clickResult")
-                // Like the reference (p2/e): the click result is not checked
-                // and there is no post-click verification. The confirm
-                // handler takes over from here; the dialog's own
-                // window-state-changed event drives handleConfirmWindow.
-                stage = Stage.WAIT_CONFIRM
             }
         } catch (_: Exception) {
             try {
@@ -622,10 +628,8 @@ class ForceStopEngine(private val appContext: Context) {
 
     private fun handleConfirmWindow(root: AccessibilityNodeInfo) {
         if (stage != Stage.WAIT_CONFIRM) return
-        listener?.onLog("  [dbg] confirmation dialog event seen")
         val ok = findConfirmButton(root)
         if (ok == null) {
-            listener?.onLog("  [dbg] dialog seen but OK button not found in event tree")
             return
         }
         // Like the reference (p2/b): mark the dialog window handled when its
@@ -640,46 +644,78 @@ class ForceStopEngine(private val appContext: Context) {
     private fun clickConfirmButton(ok: AccessibilityNodeInfo) {
         try {
             if (!ok.isEnabled) {
-                listener?.onLog("  [dbg] OK button found but DISABLED")
                 completeAttempt(AttemptSignal.CONFIRM_DISABLED)
                 return
             }
-            listener?.onLog("  [dbg] OK button found, clicking")
             // Content-change events stay in the static mask for the whole
             // run; no runtime toggle (toggles unbind the service).
             stage = Stage.IDLE
             val generation = runGeneration
-            scope.launch {
-                delay(AutomationPolicy.preClickDelayMs(turbo))
-                // Cancelled/superseded during the delay: don't click OK,
-                // and never complete a newer run's attempt signal.
-                if (!running || generation != runGeneration) {
-                    try { ok.recycle() } catch (_: Exception) {}
-                    return@launch
+            val delayMs = AutomationPolicy.preClickDelayMs(turbo)
+            if (delayMs <= 0L) {
+                // Turbo: click inline on the event thread (see
+                // handleForceStopWindow).
+                clickConfirmOk(ok, generation)
+            } else {
+                scope.launch {
+                    delay(delayMs)
+                    clickConfirmOk(ok, generation)
                 }
-                val clickResult = try {
-                    withContext(Dispatchers.Main) {
-                        ok.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    }
-                } catch (_: Exception) {
-                    false
-                } finally {
-                    try {
-                        ok.recycle()
-                    } catch (_: Exception) {
-                    }
-                }
-                listener?.onLog("  [dbg] OK click dispatched, result=$clickResult")
-                // Like the reference (p2/b): the click result is not checked
-                // and the stopped state is not re-verified. Once OK is
-                // clicked the attempt counts as stopped.
-                completeAttempt(AttemptSignal.CONFIRM_CLICK_OK)
             }
         } catch (_: Exception) {
             try {
                 ok.recycle()
             } catch (_: Exception) {
             }
+        }
+    }
+
+    /**
+     * Clicks "Force stop" (after any pre-click delay). Runs on the main
+     * thread. Cancelled/superseded runs never click and never touch the
+     * newer run's stage. Like the reference (p2/e) the click result is
+     * not checked and there is no post-click verification; the dialog's
+     * own window event drives [handleConfirmWindow].
+     */
+    private fun clickForceStop(button: AccessibilityNodeInfo, generation: Int) {
+        if (!running || generation != runGeneration) {
+            try { button.recycle() } catch (_: Exception) {}
+            return
+        }
+        try {
+            button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Exception) {
+        } finally {
+            try {
+                button.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        if (generation == runGeneration) stage = Stage.WAIT_CONFIRM
+    }
+
+    /**
+     * Clicks the confirmation OK (after any pre-click delay). Like the
+     * reference (p2/b) the click result is not checked and the stopped
+     * state is not re-verified; once OK is clicked the attempt counts
+     * as stopped.
+     */
+    private fun clickConfirmOk(ok: AccessibilityNodeInfo, generation: Int) {
+        if (!running || generation != runGeneration) {
+            try { ok.recycle() } catch (_: Exception) {}
+            return
+        }
+        try {
+            ok.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Exception) {
+        } finally {
+            try {
+                ok.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        if (generation == runGeneration) {
+            completeAttempt(AttemptSignal.CONFIRM_CLICK_OK)
         }
     }
 
@@ -762,8 +798,14 @@ class ForceStopEngine(private val appContext: Context) {
 
     private fun clickableAncestorByTextContains(
         node: AccessibilityNodeInfo,
-        text: String
+        text: String,
+        budget: IntArray = intArrayOf(MAX_NODE_VISITS)
     ): AccessibilityNodeInfo? {
+        // Bounded walk: this runs on the main thread inside the event
+        // callback, and content-changed events can flood in. An unbounded
+        // walk of a huge Settings tree risks an ANR, which gets the
+        // accessibility service killed.
+        if (budget[0]-- <= 0) return null
         try {
             val id = node.viewIdResourceName
             if (id != null && id.endsWith("/summary")) return null
@@ -780,7 +822,7 @@ class ForceStopEngine(private val appContext: Context) {
                 } catch (_: Exception) {
                     null
                 } ?: continue
-                val hit = clickableAncestorByTextContains(child, text)
+                val hit = clickableAncestorByTextContains(child, text, budget)
                 if (hit != null) return hit
             }
         } catch (_: Exception) {
@@ -814,7 +856,8 @@ class ForceStopEngine(private val appContext: Context) {
     private fun findClickableByViewIdSuffix(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val deque = ArrayDeque<AccessibilityNodeInfo>()
         deque.add(root)
-        while (deque.isNotEmpty()) {
+        var visits = 0
+        while (deque.isNotEmpty() && visits++ < MAX_NODE_VISITS) {
             val n = deque.removeFirst()
             try {
                 if (NodeMatchers.isForceStopId(n.viewIdResourceName)) {
@@ -875,15 +918,6 @@ class ForceStopEngine(private val appContext: Context) {
     private fun isSettingsHost(pkg: String): Boolean =
         pkg == "com.android.settings" || pkg == "com.miui.securitycenter"
 
-    private fun appLabel(pkg: String): String {
-        return try {
-            val ai = appContext.packageManager.getApplicationInfo(pkg, 0)
-            appContext.packageManager.getApplicationLabel(ai).toString()
-        } catch (_: Exception) {
-            pkg
-        }
-    }
-
     companion object {
         private val FORCE_STOP_RES_NAMES = arrayOf("force_stop", "menu_item_force_stop")
         private val CONFIRM_VIEW_IDS = arrayOf(
@@ -899,5 +933,12 @@ class ForceStopEngine(private val appContext: Context) {
 
         /** Settle time before the after-run available-RAM reading. */
         private const val RAM_SETTLE_MS = 600L
+
+        /**
+         * Max nodes visited per button search. Settings App-info trees
+         * are a few hundred nodes; the cap only bites on pathological
+         * trees, where it keeps the main-thread event callback short.
+         */
+        private const val MAX_NODE_VISITS = 800
     }
 }

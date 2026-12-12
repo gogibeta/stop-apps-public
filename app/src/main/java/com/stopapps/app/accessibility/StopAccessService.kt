@@ -3,7 +3,6 @@ package com.stopapps.app.accessibility
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
-import com.stopapps.app.data.FileLogger
 
 /**
  * Accessibility service that powers the force-stop automation.
@@ -21,9 +20,39 @@ class StopAccessService : AccessibilityService() {
             private set
 
         /** True if the user has enabled this service in system Settings. */
-        fun isEnabled(context: android.content.Context): Boolean {
+        fun isEnabled(context: android.content.Context): Boolean =
+            state(context) != AccessibilityState.DISABLED
+
+        /**
+         * Current service state. "Enabled" is read from two sources —
+         * the AccessibilityManager's enabled-services list and the
+         * Settings.Secure string — because OEM builds (vivo/OriginOS)
+         * do not always keep both in sync when they kill the service.
+         * "Connected" means a live bound instance exists. Enabled but
+         * not connected is the "it stopped by itself" state the UI
+         * surfaces with a re-enable action.
+         */
+        fun state(context: android.content.Context): AccessibilityState {
+            val connected = instance != null
+            if (connected) return AccessibilityState.CONNECTED
+            return classifyAccessibility(isEnabledInSettings(context), connected = false)
+        }
+
+        private fun isEnabledInSettings(context: android.content.Context): Boolean {
+            val expected = "${context.packageName}/${StopAccessService::class.java.name}"
+            // Source 1: AccessibilityManager's enabled list.
+            try {
+                val am = context.getSystemService(
+                    android.content.Context.ACCESSIBILITY_SERVICE
+                ) as? android.view.accessibility.AccessibilityManager
+                val services = am?.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+                ).orEmpty()
+                if (services.any { it.id.equals(expected, ignoreCase = true) }) return true
+            } catch (_: Exception) {
+            }
+            // Source 2: the Settings.Secure enabled-services string.
             return try {
-                val expected = "${context.packageName}/${StopAccessService::class.java.name}"
                 val enabled = android.provider.Settings.Secure.getString(
                     context.contentResolver,
                     android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
@@ -36,12 +65,17 @@ class StopAccessService : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
-        super.onServiceConnected()
+        try {
+            super.onServiceConnected()
+        } catch (_: Throwable) {
+        }
         instance = this
-        FileLogger.log("a11y", "service CONNECTED (bound by system)")
         // Wake the engine: it may be waiting for this rebind after a
         // mid-run unbind (vivo battery management).
-        ForceStopEngineHolder.engine?.onServiceRebound()
+        try {
+            ForceStopEngineHolder.engine?.onServiceRebound()
+        } catch (_: Throwable) {
+        }
         // NOTE: the event types / flags / notification timeout are declared
         // statically in accessibility_service_config.xml and are NEVER
         // changed at runtime. Calling setServiceInfo() at runtime makes the
@@ -52,24 +86,33 @@ class StopAccessService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        FileLogger.log("a11y", "service UNBOUND by system — automation will stop working until rebound", level = "WARN")
         if (instance === this) instance = null
         // Tell the engine so a mid-run attempt waits for the rebind instead
         // of failing on a dead attempt.
-        ForceStopEngineHolder.engine?.onServiceUnbound()
-        return super.onUnbind(intent)
+        try {
+            ForceStopEngineHolder.engine?.onServiceUnbound()
+        } catch (_: Throwable) {
+        }
+        return try {
+            super.onUnbind(intent)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        // Crash-proof: an exception escaping this callback can get the
+        // service disabled by the system. The engine does bounded,
+        // non-blocking work per event; anything unexpected is dropped.
         try {
             ForceStopEngineHolder.engine?.onAccessibilityEvent(event)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
     override fun onInterrupt() {
-        FileLogger.log("a11y", "service INTERRUPTED by system", level = "WARN")
+        // Nothing to interrupt: the engine owns all run state.
     }
 
     /**
@@ -94,11 +137,8 @@ class StopAccessService : AccessibilityService() {
     /** Best-effort global BACK press (used to leave Settings after a run). */
     fun pressBack(): Boolean {
         return try {
-            val ok = performGlobalAction(GLOBAL_ACTION_BACK)
-            FileLogger.log("a11y", "GLOBAL_ACTION_BACK dispatched, accepted=$ok")
-            ok
-        } catch (e: Exception) {
-            FileLogger.logException("a11y", "pressBack", e)
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        } catch (_: Throwable) {
             false
         }
     }
@@ -110,13 +150,7 @@ class StopAccessService : AccessibilityService() {
      * is the reliable way to open the next App info screen mid-run.
      */
     fun startActivityForAutomation(intent: Intent) {
-        try {
-            startActivity(intent)
-            FileLogger.log("a11y", "startActivity for automation dispatched: ${intent.data}")
-        } catch (e: Exception) {
-            FileLogger.logException("a11y", "startActivityForAutomation", e)
-            throw e
-        }
+        startActivity(intent)
     }
 }
 

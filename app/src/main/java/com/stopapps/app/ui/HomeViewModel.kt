@@ -4,14 +4,15 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.stopapps.app.StopApps
+import com.stopapps.app.accessibility.AccessibilityState
 import com.stopapps.app.accessibility.ForceStopEngineHolder
 import com.stopapps.app.accessibility.StopAccessService
 import com.stopapps.app.data.AppEntry
 import com.stopapps.app.data.AppRepository
-import com.stopapps.app.data.FileLogger
 import com.stopapps.app.data.PrefsStore
 import com.stopapps.app.data.RamInfo
-import com.stopapps.app.service.RunLog
+import com.stopapps.app.service.RunOutcome
 import com.stopapps.app.service.RunProgress
 import com.stopapps.app.service.StopRunnerService
 import kotlinx.coroutines.Dispatchers
@@ -62,14 +63,23 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     /** Live run progress for the on-screen "X of Y" overlay; null when idle. */
     val progress: StateFlow<RunProgress.State?> = RunProgress.state
 
-    private val _logVersion = MutableStateFlow(0L)
-    val logVersion: StateFlow<Long> = _logVersion.asStateFlow()
-
     private val _hasUsageAccess = MutableStateFlow(false)
     val hasUsageAccess: StateFlow<Boolean> = _hasUsageAccess.asStateFlow()
 
+    /**
+     * True only when the accessibility service is enabled AND connected
+     * (a run can actually start). Enabled-but-killed-by-the-phone reads
+     * as false here and as ENABLED_NOT_CONNECTED in [a11yState].
+     */
     private val _a11yEnabled = MutableStateFlow(false)
     val a11yEnabled: StateFlow<Boolean> = _a11yEnabled.asStateFlow()
+
+    private val _a11yState = MutableStateFlow(AccessibilityState.DISABLED)
+    val a11yState: StateFlow<AccessibilityState> = _a11yState.asStateFlow()
+
+    /** True when the phone exempts us from battery optimization. */
+    private val _batteryExempt = MutableStateFlow(false)
+    val batteryExempt: StateFlow<Boolean> = _batteryExempt.asStateFlow()
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
@@ -78,23 +88,15 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val _lastSummary = MutableStateFlow<RunSummary?>(null)
     val lastSummary: StateFlow<RunSummary?> = _lastSummary.asStateFlow()
 
-    /** One-shot toast message for log export results. */
-    private val _toastMsg = MutableStateFlow<String?>(null)
-    val toastMsg: StateFlow<String?> = _toastMsg.asStateFlow()
-
-    /** Number of lines currently in the persistent log.json. */
-    private val _logLines = MutableStateFlow(0L)
-    val logLines: StateFlow<Long> = _logLines.asStateFlow()
-
     private var monitorJob: Job? = null
 
     /**
-     * The last run-finished marker the monitor already reacted to. Tracking
-     * the marker itself (instead of comparing summaries) means dismissing
-     * the result card does not make it reappear on the next monitor tick,
-     * and a repeat run with identical numbers still reloads the list.
+     * Sequence of the last published run outcome already reacted to.
+     * Sequences are monotonic, so dismissing the result card does not make
+     * it reappear, and a repeat run with identical numbers still reloads
+     * the list.
      */
-    private var lastSeenRunMarker: String? = null
+    private var lastSeenOutcomeSequence = 0L
 
     /** Packages in the run most recently started from this UI. */
     private var pendingRunPackages: Set<String> = emptySet()
@@ -111,6 +113,33 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             prefs.accessibilityConsent.collect { _accessibilityConsent.value = it }
+        }
+        viewModelScope.launch {
+            RunOutcome.state.collect { outcome ->
+                if (outcome != null &&
+                    shouldReactToRunOutcome(outcome.sequence, lastSeenOutcomeSequence)
+                ) {
+                    lastSeenOutcomeSequence = outcome.sequence
+                    _lastSummary.value = RunSummary(
+                        stopped = outcome.stopped,
+                        failed = outcome.failed,
+                        skipped = outcome.skipped,
+                        ramFreedBytes = outcome.ramFreedBytes,
+                        durationMs = outcome.durationMs,
+                        turbo = outcome.turbo
+                    )
+                    // Attempted apps are deselected so a second tap never
+                    // re-runs the same set by accident.
+                    _selection.value =
+                        selectionAfterRun(_selection.value, pendingRunPackages)
+                    pendingRunPackages = emptySet()
+                    // A run just finished: reload the app list so the
+                    // running counts and rows refresh without a manual
+                    // pull. The service persisted what it learned before
+                    // publishing, so learned-invalid apps stay hidden.
+                    loadApps()
+                }
+            }
         }
         refreshAll()
         startMonitors()
@@ -131,8 +160,22 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun refreshAccessStates() {
         _hasUsageAccess.value = withContext(Dispatchers.IO) { repo.hasUsageAccess() }
-        _a11yEnabled.value = withContext(Dispatchers.IO) {
-            StopAccessService.isEnabled(getApplication())
+        refreshA11yAndBattery()
+    }
+
+    private suspend fun refreshA11yAndBattery() {
+        val app = getApplication<StopApps>()
+        val state = withContext(Dispatchers.IO) { StopAccessService.state(app) }
+        _a11yState.value = state
+        _a11yEnabled.value = state == AccessibilityState.CONNECTED
+        _batteryExempt.value = withContext(Dispatchers.IO) {
+            try {
+                val pm = app.getSystemService(android.content.Context.POWER_SERVICE)
+                    as? android.os.PowerManager
+                pm?.isIgnoringBatteryOptimizations(app.packageName) == true
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -172,39 +215,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         monitorJob = viewModelScope.launch {
             while (isActive) {
                 _running.value = ForceStopEngineHolder.engine?.running == true
-                val v = RunLog.version
-                if (v != _logVersion.value) {
-                    _logVersion.value = v
-                    // Pick up the finished-run marker as a success summary.
-                    val marker = RunLog.snapshot()
-                        .lastOrNull { it.startsWith("[dbg] run finished:") }
-                    val summary = marker?.removePrefix("[dbg] ")?.let { parseRunSummary(it) }
-                    if (summary != null && shouldReactToRunMarker(marker, lastSeenRunMarker)) {
-                        lastSeenRunMarker = marker
-                        _lastSummary.value = summary
-                        // Attempted apps are deselected so a second tap
-                        // never re-runs the same set by accident.
-                        _selection.value =
-                            selectionAfterRun(_selection.value, pendingRunPackages)
-                        pendingRunPackages = emptySet()
-                        // A run just finished: reload the app list so the
-                        // running counts and rows refresh without a manual
-                        // pull. Separate launch so the monitor keeps ticking.
-                        viewModelScope.launch { loadApps() }
-                    } else if (marker == null) {
-                        // Log was cleared for a new run: forget the old
-                        // marker so even an identical result counts as new.
-                        lastSeenRunMarker = null
-                    }
-                }
-                _logLines.value = withContext(Dispatchers.IO) { FileLogger.lineCount() }
-                // Refresh BOTH permission states while visible, so granting
-                // or revoking in system Settings shows up live on return.
-                // isEnabled() is a Settings.Secure binder IPC to
-                // system_server: it must NOT run on the main thread.
-                _a11yEnabled.value = withContext(Dispatchers.IO) {
-                    StopAccessService.isEnabled(getApplication())
-                }
+                // Refresh permission/service states while visible, so
+                // granting, revoking, or the phone killing the service
+                // shows up live. These are binder IPCs to system_server:
+                // they must NOT run on the main thread.
+                refreshA11yAndBattery()
                 _hasUsageAccess.value = withContext(Dispatchers.IO) {
                     repo.hasUsageAccess()
                 }
@@ -279,13 +294,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     fun stopSelected() {
         val pkgs = _selection.value.toList()
         if (pkgs.isEmpty()) return
-        // A run is already in flight: a second start would be ignored by
-        // the engine but would still clear the live run's log.
+        // A run is already in flight: ignore the second start.
         if (ForceStopEngineHolder.engine?.running == true) return
         if (RunProgress.state.value != null) return
         pendingRunPackages = pkgs.toSet()
         _lastSummary.value = null
-        RunLog.clear()
         StopRunnerService.start(getApplication(), pkgs, _turbo.value)
     }
 
@@ -296,30 +309,31 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openUsageSettings() = repo.openUsageAccessSettings()
 
-    fun logLines(): List<String> = RunLog.snapshot()
-
-    fun clearSummary() {
-        _lastSummary.value = null
-    }
-
-    fun consumeToast() {
-        _toastMsg.value = null
-    }
-
-    /** Copies the persistent log.json into the public Downloads folder. */
-    fun downloadLog() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val name = FileLogger.copyToDownloads(getApplication())
-            _toastMsg.value = if (name != null)
-                "Log saved to Downloads/$name"
-            else
-                "Could not save the log — nothing recorded yet?"
+    /**
+     * Opens the system battery-optimization list so the user can exempt
+     * Stop Apps. Uses the settings-list intent only — never the
+     * REQUEST_IGNORE_BATTERY_OPTIMIZATIONS permission (Play restricts it).
+     */
+    fun openBatterySettings() {
+        val app = getApplication<StopApps>()
+        val intent = android.content.Intent(
+            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            app.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                app.startActivity(
+                    android.content.Intent(android.provider.Settings.ACTION_SETTINGS)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Exception) {
+            }
         }
     }
 
-    /** Returns a share intent for log.json (FileProvider), or null. */
-    fun shareLogIntent(): android.content.Intent? {
-        return FileLogger.shareIntent(getApplication())
+    fun clearSummary() {
+        _lastSummary.value = null
     }
 
     override fun onCleared() {

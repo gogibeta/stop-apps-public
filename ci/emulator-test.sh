@@ -5,8 +5,9 @@
 # launches the app, then:
 #   2a. taps "Select all" and verifies N apps get selected, then "Clear";
 #   2b. searches for one real app (Chrome/Gmail/Maps/YouTube), selects it,
-#       taps "Stop 1 apps" and verifies the ForceStopEngine automation
-#       trace ([dbg] lines) in logcat through to the run-finished marker.
+#       taps "Stop 1 apps" and verifies the run end-to-end from the UI:
+#       the system Settings App-info screen comes to the foreground (the
+#       engine engaged) and the result card ("N app(s) stopped") appears.
 # The harness tolerates slow emulator boot and a wedged system_server
 # ("Process system isn't responding" — common on software-emulated runners):
 # every adb call that can block runs under `timeout`, a persistent system ANR
@@ -466,36 +467,48 @@ echo "selected 1 app -> '$STOPLABEL'"
 wait_and_tap "^Stop 1 apps$" "Stop 1 app" 60 || { echo "STOP TAP FAILED"; exit 1; }
 
 echo "=== waiting for the run to finish (up to 8 min) ==="
+# The app has no diagnostic log (removed for Play); verify from the UI.
+# Engine engagement = the system Settings App-info screen reaches the
+# foreground during the run. Completion = the result card title
+# ("1 app stopped" / "0 apps stopped" / ...) appears back in our app.
 FOUND=""
-for _ in $(seq 1 48); do
-  sleep 10
+RESULT=""
+SETTINGS_SEEN=""
+for _ in $(seq 1 96); do
+  sleep 5
+  dismiss_system_dialogs || true
   if app_crashed; then
     echo "APP CRASHED DURING RUN"
     save_crash
     exit 1
   fi
-  if tadb logcat -d -t 4000 2>/dev/null | grep -q "\[dbg\] run finished"; then FOUND=1; break; fi
+  if [ -z "$SETTINGS_SEEN" ]; then
+    TOP=$(timeout 30 adb shell dumpsys activity activities 2>/dev/null | grep -m1 -iE "topResumedActivity|mResumedActivity" || true)
+    case "$TOP" in *com.android.settings*) SETTINGS_SEEN=1 ;; esac
+  fi
+  if ui_dump; then
+    if RESULT=$(node_text "^[0-9]+ apps? stopped$"); then FOUND=1; break; fi
+  fi
 done
 if [ -z "$FOUND" ]; then
-  echo "RUN DID NOT FINISH IN TIME"
+  echo "RUN DID NOT FINISH IN TIME (no result card)"
   tadb logcat -d -t 4000 > "$OUT/logcat-full.txt" || true
+  screenshot "stopapps-after.png"
   exit 1
 fi
 
 echo "=== collecting stop-run diagnostics ==="
 tadb logcat -d > "$OUT/logcat-full.txt" || true
 grep -iE "stopapps|StopAccess|ForceStop" "$OUT/logcat-full.txt" | tail -120 > "$OUT/logcat-stopapps.txt" || true
-grep -a "StopApps" "$OUT/logcat-full.txt" > "$OUT/stop-run-dbg.txt" || true
 screenshot "stopapps-after.png"
 
-DBG=$(grep -ac "\[dbg\]" "$OUT/stop-run-dbg.txt" || true)
-STOPPED=$(grep -ac "Stopped " "$OUT/stop-run-dbg.txt" || true)
-COULDNOT=$(grep -ac "Could not stop" "$OUT/stop-run-dbg.txt" || true)
-echo "engine [dbg] lines : $DBG"
-echo "apps stopped       : $STOPPED"
-echo "apps could-not-stop: $COULDNOT"
-grep -a "\[dbg\] run finished" "$OUT/stop-run-dbg.txt" | tail -1
-if [ "$DBG" -eq 0 ]; then echo "ENGINE NEVER ENGAGED (no [dbg] lines)"; exit 1; fi
+STOPPED=$(echo "$RESULT" | grep -o "^[0-9]*")
+echo "result card        : $RESULT"
+echo "settings foreground: ${SETTINGS_SEEN:-no}"
+if [ -z "$SETTINGS_SEEN" ] && [ "${STOPPED:-0}" -eq 0 ]; then
+  echo "ENGINE NEVER ENGAGED (Settings never foreground, nothing stopped)"
+  exit 1
+fi
 
 echo "=== final crash check ==="
 if app_crashed; then
