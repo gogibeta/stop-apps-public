@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Edge-to-edge is enforced on Android 16 (targetSdk 36): no
+         statusBarColor / navigationBarColor opt-out. Compose Scaffold
+         insets keep content clear of the system bars; the window
+         background matches the grouped background to avoid a flash. -->
     <style name="Theme.StopApps" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@android:color/white</item>
-        <item name="android:statusBarColor">@android:color/white</item>
+        <item name="android:windowBackground">#F2F2F7</item>
     </style>
 </resources>

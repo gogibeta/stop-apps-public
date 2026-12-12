@@ -74,11 +74,27 @@ object AutomationPolicy {
         eventTypes and EVENT_WINDOW_CONTENT_CHANGED.inv()
 
     /**
+     * Honest RAM-change estimate from available-memory readings around a
+     * run. The raw delta (availAfter - availBefore) is noisy: other apps
+     * starting or dying during the run move it either way. Clamp to
+     * [0, totalRam] so the UI never shows negative "freed" memory or more
+     * than the device has. Unknown readings (<= 0) yield 0 rather than a
+     * fabricated number.
+     */
+    fun clampRamFreedBytes(availBefore: Long, availAfter: Long, totalRam: Long): Long {
+        if (availBefore <= 0 || availAfter <= 0 || totalRam <= 0) return 0L
+        return (availAfter - availBefore).coerceIn(0L, totalRam)
+    }
+
+    /**
      * Orders the stop queue: [DEFERRED_PACKAGE] (Chrome) is moved to the end,
      * everything else keeps its relative order.
      */
     fun orderQueue(packages: List<String>): List<String> {
-        if (DEFERRED_PACKAGE !in packages) return packages
-        return packages.filter { it != DEFERRED_PACKAGE } + DEFERRED_PACKAGE
+        // Dedupe defensively: a package must be attempted at most once per
+        // run, so stopped+failed+skipped always sums to the queue size.
+        val unique = packages.distinct()
+        if (DEFERRED_PACKAGE !in unique) return unique
+        return unique.filter { it != DEFERRED_PACKAGE } + DEFERRED_PACKAGE
     }
 }

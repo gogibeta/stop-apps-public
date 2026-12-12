@@ -20,6 +20,8 @@ class PrefsStore(private val context: Context) {
     companion object {
         private val KEY_WHITELIST = stringSetPreferencesKey("whitelist")
         private val KEY_TURBO = booleanPreferencesKey("turbo")
+        private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
+        private val KEY_ACCESSIBILITY_CONSENT = booleanPreferencesKey("accessibility_consent")
         private val KEY_LAST_STOPPED = longPreferencesKey("last_stopped_time")
 
         /**
@@ -37,6 +39,21 @@ class PrefsStore(private val context: Context) {
 
     val turbo: Flow<Boolean> =
         context.prefs.data.map { it[KEY_TURBO] ?: false }
+
+    /**
+     * Whether launchable system apps appear in the list. Defaults to true,
+     * preserving the pre-toggle behavior and counts.
+     */
+    val includeSystemApps: Flow<Boolean> =
+        context.prefs.data.map { it[KEY_INCLUDE_SYSTEM_APPS] ?: true }
+
+    /**
+     * Whether the user agreed to the in-app accessibility disclosure.
+     * Recorded on agreement; the disclosure is still shown again whenever
+     * the service is off and the user goes to enable it.
+     */
+    val accessibilityConsent: Flow<Boolean> =
+        context.prefs.data.map { it[KEY_ACCESSIBILITY_CONSENT] ?: false }
 
     /**
      * When the last stop run finished (epoch millis). The reference default
@@ -72,6 +89,14 @@ class PrefsStore(private val context: Context) {
 
     suspend fun setTurbo(enabled: Boolean) {
         context.prefs.edit { it[KEY_TURBO] = enabled }
+    }
+
+    suspend fun setIncludeSystemApps(enabled: Boolean) {
+        context.prefs.edit { it[KEY_INCLUDE_SYSTEM_APPS] = enabled }
+    }
+
+    suspend fun setAccessibilityConsent(agreed: Boolean) {
+        context.prefs.edit { it[KEY_ACCESSIBILITY_CONSENT] = agreed }
     }
 
     suspend fun addToWhitelist(pkg: String) {

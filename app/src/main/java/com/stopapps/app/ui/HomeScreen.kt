@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,12 +18,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -34,14 +40,14 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -49,15 +55,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,15 +77,24 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.stopapps.app.R
 import com.stopapps.app.data.AppEntry
+import com.stopapps.app.data.AppLinks
 import com.stopapps.app.service.RunProgress
 
+/**
+ * Home screen, redesigned on HIG principles translated to Material 3:
+ * large title hierarchy, grouped inset sections with quiet section
+ * headers, one accent color, 8dp spacing grid, >=48dp touch targets,
+ * calm determinate progress and success feedback. Android conventions
+ * (Material switches/chips/buttons, top app bar actions) are kept —
+ * no imitation iOS chrome.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -88,6 +107,7 @@ fun HomeScreen(
     val loading by vm.loading.collectAsState()
     val selection by vm.selection.collectAsState()
     val turbo by vm.turbo.collectAsState()
+    val includeSystemApps by vm.includeSystemApps.collectAsState()
     val running by vm.running.collectAsState()
     val progress by vm.progress.collectAsState()
     val hasUsage by vm.hasUsageAccess.collectAsState()
@@ -97,13 +117,42 @@ fun HomeScreen(
     val lastSummary by vm.lastSummary.collectAsState()
     val toastMsg by vm.toastMsg.collectAsState()
     val logLineCount by vm.logLines.collectAsState()
-    var showLog by remember { mutableStateOf(false) }
-    var filter by remember { mutableStateOf(AppFilter.RUNNING) }
+    var showLog by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(AppFilter.RUNNING) }
+    var showDisclosure by rememberSaveable { mutableStateOf(false) }
 
-    // One-shot toast for log export results.
-    toastMsg?.let { msg ->
-        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
-        vm.consumeToast()
+    // One-shot toast for diagnostics export results. In a LaunchedEffect,
+    // not the composition body, so recompositions cannot show it twice.
+    LaunchedEffect(toastMsg) {
+        toastMsg?.let { msg ->
+            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+            vm.consumeToast()
+        }
+    }
+
+    fun openAccessibilitySettings() {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    // Prominent disclosure (Play policy): always shown before sending the
+    // user to system Settings to enable the service — including when the
+    // service was enabled before and later turned off.
+    if (showDisclosure) {
+        AccessibilityDisclosureDialog(
+            onAgree = {
+                showDisclosure = false
+                vm.agreeAccessibilityDisclosure()
+                openAccessibilitySettings()
+            },
+            onNotNow = { showDisclosure = false }
+        )
     }
 
     val visible = remember(apps, query, filter) {
@@ -114,17 +163,27 @@ fun HomeScreen(
                     e.packageName.contains(query, ignoreCase = true))
         }
     }
-    // Recompose log panel when new lines arrive.
     @Suppress("UNUSED_VARIABLE")
     val logTick = logVersion
     val logLines = remember(logTick) { vm.logLines() }
+    val versionName = remember {
+        try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold) },
+                title = {},
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
                 actions = {
-                    IconButton(onClick = { vm.refreshAll() }) {
+                    IconButton(onClick = { vm.refreshAll() }, enabled = !running) {
                         Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.refresh))
                     }
                     IconButton(onClick = onOpenWhitelist) {
@@ -137,155 +196,234 @@ fun HomeScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(inner)
+                .padding(inner),
+            contentAlignment = Alignment.TopCenter
         ) {
+            // Cap content width on large screens / foldables (layout adapts
+            // to available space; nothing is orientation-locked).
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
+                    .widthIn(max = 640.dp)
                     .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-            item { Spacer(Modifier.height(4.dp)) }
-
-            // ---- RAM card ----
-            item { RamCard(ram = ram) }
-
-            // ---- setup checklist ----
-            if (!hasUsage || !a11y) {
+                // ---- large title ----
                 item {
-                    SetupCard(
-                        hasUsage = hasUsage,
-                        a11y = a11y,
-                        onGrantUsage = { vm.openUsageSettings() },
-                        onOpenA11y = {
-                            try {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                )
-                            } catch (_: Exception) {
-                            }
-                        }
-                    )
-                }
-            }
-
-            // ---- run controls ----
-            item {
-                RunControls(
-                    running = running,
-                    turbo = turbo,
-                    selectedCount = selection.size,
-                    canRun = a11y && selection.isNotEmpty(),
-                    onTurboChange = vm::setTurbo,
-                    onStop = vm::stopSelected,
-                    onCancel = vm::cancelRun
-                )
-            }
-
-            // ---- success card (last finished run) ----
-            if (!running && lastSummary != null) {
-                item {
-                    ResultCard(
-                        summary = lastSummary!!,
-                        onDismiss = vm::clearSummary
-                    )
-                }
-            }
-
-            // ---- log panel ----
-            if (logLines.isNotEmpty() || running) {
-                item {
-                    LogPanel(
-                        lines = logLines,
-                        expanded = showLog,
-                        onToggle = { showLog = !showLog },
-                        persistentCount = logLineCount,
-                        onDownload = vm::downloadLog,
-                        onShare = {
-                            try {
-                                vm.shareLogIntent()?.let {
-                                    context.startActivity(
-                                        Intent.createChooser(it, "Share log.json").apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        }
-                                    )
-                                }
-                            } catch (_: Exception) {
-                            }
-                        }
-                    )
-                }
-            }
-
-            // ---- search + filters ----
-            item {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = vm::setQuery,
-                    modifier = Modifier.fillMaxWidth(),
-                    leadingIcon = { Icon(Icons.Filled.Search, null) },
-                    placeholder = { Text(stringResource(R.string.search_hint)) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp)
-                )
-            }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = filter == AppFilter.ALL,
-                        onClick = { filter = AppFilter.ALL },
-                        label = { Text(stringResource(R.string.filter_all)) }
-                    )
-                    FilterChip(
-                        selected = filter == AppFilter.RUNNING,
-                        onClick = { filter = AppFilter.RUNNING },
-                        label = { Text(stringResource(R.string.filter_running)) }
-                    )
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { vm.selectAllVisible(visible) }) {
-                        Text(stringResource(R.string.select_all))
-                    }
-                    TextButton(onClick = vm::clearSelection) {
-                        Text(stringResource(R.string.clear))
-                    }
-                }
-            }
-
-            // ---- app list ----
-            if (loading) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                }
-            } else if (visible.isEmpty()) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Column(Modifier.padding(top = 8.dp, bottom = 8.dp)) {
                         Text(
-                            if (filter == AppFilter.RUNNING && !hasUsage)
-                                stringResource(R.string.no_running_no_usage)
-                            else
-                                stringResource(R.string.no_apps),
+                            stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.displaySmall
+                        )
+                        Text(
+                            stringResource(R.string.home_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-            } else {
-                items(visible, key = { it.packageName }) { entry ->
-                    AppRow(
-                        entry = entry,
-                        checked = entry.packageName in selection,
-                        onToggle = { vm.toggleSelect(entry.packageName) },
-                        onWhitelist = { vm.toggleWhitelist(entry.packageName) }
+
+                // ---- memory ----
+                item { SectionHeader(stringResource(R.string.section_memory)) }
+                item { RamCard(ram = ram) }
+
+                // ---- setup checklist ----
+                if (!hasUsage || !a11y) {
+                    item { Spacer(Modifier.height(16.dp)) }
+                    item { SectionHeader(stringResource(R.string.section_setup)) }
+                    item {
+                        SetupCard(
+                            hasUsage = hasUsage,
+                            a11y = a11y,
+                            onGrantUsage = { vm.openUsageSettings() },
+                            onOpenA11y = { showDisclosure = true }
+                        )
+                    }
+                }
+
+                // ---- settings (grouped) ----
+                item { Spacer(Modifier.height(16.dp)) }
+                item { SectionHeader(stringResource(R.string.section_settings)) }
+                item {
+                    SettingsGroup(
+                        running = running,
+                        turbo = turbo,
+                        includeSystemApps = includeSystemApps,
+                        onTurboChange = vm::setTurbo,
+                        onIncludeSystemAppsChange = vm::setIncludeSystemApps
                     )
                 }
-            }
-            item { Spacer(Modifier.height(80.dp)) }
+                item { Spacer(Modifier.height(8.dp)) }
+                item {
+                    RunButton(
+                        running = running,
+                        selectedCount = selection.size,
+                        canRun = a11y && selection.isNotEmpty(),
+                        onStop = vm::stopSelected,
+                        onCancel = vm::cancelRun
+                    )
+                }
+
+                // ---- success card (last finished run) ----
+                if (!running && lastSummary != null) {
+                    item { Spacer(Modifier.height(16.dp)) }
+                    item {
+                        ResultCard(
+                            summary = lastSummary!!,
+                            onDismiss = vm::clearSummary
+                        )
+                    }
+                }
+
+                // ---- diagnostics ----
+                if (logLines.isNotEmpty() || running) {
+                    item { Spacer(Modifier.height(16.dp)) }
+                    item { SectionHeader(stringResource(R.string.section_diagnostics)) }
+                    item {
+                        LogPanel(
+                            lines = logLines,
+                            expanded = showLog,
+                            onToggle = { showLog = !showLog },
+                            persistentCount = logLineCount,
+                            onDownload = vm::downloadLog,
+                            onShare = {
+                                try {
+                                    vm.shareLogIntent()?.let {
+                                        context.startActivity(
+                                            Intent.createChooser(it, "Share diagnostics log").apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                } catch (_: Exception) {
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // ---- apps ----
+                item { Spacer(Modifier.height(16.dp)) }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SectionHeader(stringResource(R.string.section_apps))
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (loading) ""
+                            else stringResource(R.string.apps_count, visible.size) +
+                                if (selection.isNotEmpty())
+                                    " • " + stringResource(R.string.selected_count, selection.size)
+                                else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                item {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = vm::setQuery,
+                        modifier = Modifier.fillMaxWidth(),
+                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                        placeholder = { Text(stringResource(R.string.search_hint)) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
+                item {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = filter == AppFilter.ALL,
+                            onClick = { filter = AppFilter.ALL },
+                            label = { Text(stringResource(R.string.filter_all)) }
+                        )
+                        FilterChip(
+                            selected = filter == AppFilter.RUNNING,
+                            onClick = { filter = AppFilter.RUNNING },
+                            label = { Text(stringResource(R.string.filter_running)) }
+                        )
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { vm.selectAllVisible(visible) }) {
+                            Text(stringResource(R.string.select_all))
+                        }
+                        TextButton(onClick = vm::clearSelection) {
+                            Text(stringResource(R.string.clear))
+                        }
+                    }
+                }
+
+                if (loading) {
+                    item {
+                        Box(
+                            Modifier.fillMaxWidth().padding(32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                } else if (visible.isEmpty()) {
+                    item {
+                        Box(
+                            Modifier.fillMaxWidth().padding(32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (filter == AppFilter.RUNNING && !hasUsage)
+                                    stringResource(R.string.no_running_no_usage)
+                                else
+                                    stringResource(R.string.no_apps),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    // Grouped inset list: one surface group, hairline
+                    // separators inset past the icon, rounded outer corners.
+                    itemsIndexed(visible, key = { _, e -> e.packageName }) { index, entry ->
+                        AppRow(
+                            entry = entry,
+                            checked = entry.packageName in selection,
+                            isFirst = index == 0,
+                            isLast = index == visible.lastIndex,
+                            onToggle = { vm.toggleSelect(entry.packageName) },
+                            onWhitelist = { vm.toggleWhitelist(entry.packageName) }
+                        )
+                    }
+                }
+
+                // ---- about ----
+                item { Spacer(Modifier.height(16.dp)) }
+                item { SectionHeader(stringResource(R.string.section_about)) }
+                item {
+                    AboutGroup(
+                        versionName = versionName,
+                        onPrivacyPolicy = {
+                            if (AppLinks.isPrivacyPolicyConfigured) {
+                                try {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(AppLinks.PRIVACY_POLICY_URL))
+                                            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            } else {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    R.string.privacy_policy_not_set,
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    )
+                }
+                item { Spacer(Modifier.height(32.dp)) }
             }
 
-            // ---- live run progress overlay ("12 of 65") ----
+            // ---- live run progress overlay (determinate, calm) ----
             progress?.let { p ->
                 RunProgressOverlay(
                     progress = p,
@@ -299,9 +437,103 @@ fun HomeScreen(
 
 private enum class AppFilter { ALL, RUNNING }
 
+/** Quiet uppercase section header above a grouped section. */
+@Composable
+private fun SectionHeader(text: String) {
+    Text(
+        text.uppercase(),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 16.dp, bottom = 4.dp)
+    )
+}
+
+/** Grouped inset container: raised surface, 16dp corners, no shadow. */
+@Composable
+private fun GroupSurface(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Column { content() }
+    }
+}
+
+@Composable
+private fun GroupDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(start = 16.dp),
+        thickness = 0.5.dp,
+        color = MaterialTheme.colorScheme.outlineVariant
+    )
+}
+
 /**
- * Full-screen overlay shown during a run: big "12 of 65" count, the app
- * currently being processed, a progress bar, and a cancel button.
+ * Prominent accessibility disclosure shown before opening system Settings.
+ * Plain language, explicit agreement — Play policy requirement.
+ */
+@Composable
+private fun AccessibilityDisclosureDialog(
+    onAgree: () -> Unit,
+    onNotNow: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onNotNow,
+        title = {
+            Text(
+                stringResource(R.string.a11y_disclosure_title),
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    stringResource(R.string.a11y_disclosure_intro),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(R.string.a11y_disclosure_does_title),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    stringResource(R.string.a11y_disclosure_does),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(R.string.a11y_disclosure_never_title),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    stringResource(R.string.a11y_disclosure_never),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(R.string.a11y_disclosure_control),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onAgree) {
+                Text(stringResource(R.string.a11y_disclosure_agree))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onNotNow) {
+                Text(stringResource(R.string.a11y_disclosure_not_now))
+            }
+        }
+    )
+}
+
+/**
+ * Full-screen overlay shown during a run: determinate progress, the app
+ * currently being processed, and a cancel button.
  */
 @Composable
 private fun RunProgressOverlay(
@@ -314,61 +546,52 @@ private fun RunProgressOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.55f)),
+            .background(Color.Black.copy(alpha = 0.45f)),
         contentAlignment = Alignment.Center
     ) {
-        Card(
+        Surface(
             modifier = Modifier
-                .padding(horizontal = 40.dp)
+                .padding(horizontal = 32.dp)
+                .widthIn(max = 420.dp)
                 .fillMaxWidth(),
-            shape = RoundedCornerShape(28.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 8.dp
         ) {
             Column(
-                modifier = Modifier.padding(28.dp),
+                modifier = Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text(title, style = MaterialTheme.typography.titleLarge)
                 Text(
-                    title,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
+                    stringResource(R.string.progress_apps_done, done, total),
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.primary
                 )
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        "$done",
-                        fontSize = 56.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.primary,
-                        lineHeight = 56.sp
-                    )
-                    Text(
-                        " ${stringResource(R.string.progress_of)} $total",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(bottom = 8.dp)
-                    )
-                }
                 Text(
                     progress.currentLabel ?: "",
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    fontSize = 14.sp,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
                     progress = { done.toFloat() / total.toFloat() },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(10.dp)
-                        .clip(RoundedCornerShape(5.dp)),
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
                 )
-                TextButton(onClick = onCancel) {
+                Spacer(Modifier.height(8.dp))
+                TextButton(
+                    onClick = onCancel,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text(
                         stringResource(R.string.cancel_run),
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.SemiBold
+                        color = MaterialTheme.colorScheme.error
                     )
                 }
             }
@@ -378,10 +601,7 @@ private fun RunProgressOverlay(
 
 @Composable
 private fun RamCard(ram: com.stopapps.app.data.RamInfo?) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-    ) {
+    GroupSurface {
         Row(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -389,21 +609,20 @@ private fun RamCard(ram: com.stopapps.app.data.RamInfo?) {
             Icon(
                 painterResource(R.drawable.ic_memory),
                 contentDescription = null,
-                modifier = Modifier.size(40.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                modifier = Modifier.size(32.dp),
+                tint = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     stringResource(R.string.ram_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                    style = MaterialTheme.typography.titleMedium
                 )
                 if (ram == null) {
                     Text(
                         stringResource(R.string.ram_loading),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
                     Text(
@@ -414,13 +633,14 @@ private fun RamCard(ram: com.stopapps.app.data.RamInfo?) {
                             ram.usedPercent,
                             formatBytes(ram.availBytes)
                         ),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        fontSize = 13.sp
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
                     LinearProgressIndicator(
                         progress = { ram.usedPercent / 100f },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
                     )
                 }
             }
@@ -435,15 +655,11 @@ private fun SetupCard(
     onGrantUsage: () -> Unit,
     onOpenA11y: () -> Unit
 ) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-    ) {
+    GroupSurface {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 stringResource(R.string.setup_title),
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onErrorContainer
+                style = MaterialTheme.typography.titleMedium
             )
             SetupRow(
                 done = hasUsage,
@@ -463,132 +679,214 @@ private fun SetupCard(
 
 @Composable
 private fun SetupRow(done: Boolean, text: String, actionText: String, onAction: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.heightIn(min = 48.dp)
+    ) {
         Icon(
             if (done) Icons.Filled.CheckCircle else Icons.Filled.Warning,
-            contentDescription = null,
+            contentDescription = stringResource(
+                if (done) R.string.setup_done else R.string.setup_needed
+            ),
             tint = if (done) MaterialTheme.colorScheme.tertiary
             else MaterialTheme.colorScheme.error
         )
-        Spacer(Modifier.width(8.dp))
-        Text(text, modifier = Modifier.weight(1f), fontSize = 14.sp)
+        Spacer(Modifier.width(12.dp))
+        Text(text, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         if (!done) {
-            TextButton(onClick = onAction) { Text(actionText) }
+            TextButton(onClick = onAction, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(actionText)
+            }
+        }
+    }
+}
+
+/** Grouped settings rows: whole row toggles, switch shows state. */
+@Composable
+private fun SettingsGroup(
+    running: Boolean,
+    turbo: Boolean,
+    includeSystemApps: Boolean,
+    onTurboChange: (Boolean) -> Unit,
+    onIncludeSystemAppsChange: (Boolean) -> Unit
+) {
+    GroupSurface {
+        SettingToggleRow(
+            title = stringResource(R.string.turbo_title),
+            description = stringResource(R.string.turbo_desc),
+            checked = turbo,
+            enabled = !running,
+            onCheckedChange = onTurboChange
+        )
+        GroupDivider()
+        SettingToggleRow(
+            title = stringResource(R.string.include_system_apps_title),
+            description = stringResource(R.string.include_system_apps_desc),
+            checked = includeSystemApps,
+            enabled = !running,
+            onCheckedChange = onIncludeSystemAppsChange
+        )
+    }
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+@Composable
+private fun RunButton(
+    running: Boolean,
+    selectedCount: Int,
+    canRun: Boolean,
+    onStop: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (running) {
+            Button(
+                onClick = onCancel,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Icon(painterResource(R.drawable.ic_stop), contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.cancel_run))
+            }
+        } else {
+            Button(
+                onClick = onStop,
+                enabled = canRun,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (selectedCount > 0)
+                        stringResource(R.string.stop_n_apps, selectedCount)
+                    else
+                        stringResource(R.string.stop_apps)
+                )
+            }
+            if (selectedCount == 0) {
+                Text(
+                    stringResource(R.string.select_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp)
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun RunControls(
-    running: Boolean,
-    turbo: Boolean,
-    selectedCount: Int,
-    canRun: Boolean,
-    onTurboChange: (Boolean) -> Unit,
-    onStop: () -> Unit,
-    onCancel: () -> Unit
-) {
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        stringResource(R.string.turbo_title),
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        stringResource(R.string.turbo_desc),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = turbo, onCheckedChange = onTurboChange, enabled = !running)
-            }
-            if (running) {
-                Button(
-                    onClick = onCancel,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) {
-                    Icon(painterResource(R.drawable.ic_stop), null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.cancel_run))
-                }
-            } else {
-                Button(
-                    onClick = onStop,
-                    enabled = canRun,
-                    modifier = Modifier.fillMaxWidth().height(52.dp)
-                ) {
-                    Icon(Icons.Filled.PlayArrow, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (selectedCount > 0)
-                            stringResource(R.string.stop_n_apps, selectedCount)
-                        else
-                            stringResource(R.string.stop_apps),
-                        fontSize = 16.sp
-                    )
-                }
-                if (selectedCount == 0) {
-                    Text(
-                        stringResource(R.string.select_hint),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
+private fun AboutGroup(versionName: String, onPrivacyPolicy: () -> Unit) {
+    GroupSurface {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clickable(onClick = onPrivacyPolicy)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Text(
+                stringResource(R.string.privacy_policy),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                Icons.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        GroupDivider()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Text(
+                stringResource(R.string.version),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                versionName,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
 
 @Composable
 private fun ResultCard(summary: RunSummary, onDismiss: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-    ) {
-        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+    GroupSurface {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(androidx.compose.foundation.shape.CircleShape)
-                        .background(MaterialTheme.colorScheme.primary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Filled.CheckCircle,
-                        contentDescription = null,
-                        tint = androidx.compose.ui.graphics.Color.White,
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
+                Icon(
+                    Icons.Filled.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(32.dp)
+                )
+                Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         if (summary.stopped == 1) "1 app stopped"
                         else "${summary.stopped} apps stopped",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        style = MaterialTheme.typography.titleLarge
                     )
                     Text(
                         "in ${summary.durationMs / 1000}s" +
                             if (summary.turbo) " • Turbo mode" else "",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                            .copy(alpha = 0.75f)
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(
                         Icons.Filled.Close,
-                        contentDescription = "Dismiss",
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        contentDescription = stringResource(R.string.result_dismiss),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -597,49 +895,43 @@ private fun ResultCard(summary: RunSummary, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
+                ResultStat("${summary.stopped}", stringResource(R.string.result_stopped))
                 ResultStat(
-                    value = "${summary.stopped}",
-                    label = "Stopped",
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                    "≈${formatBytes(summary.ramFreedBytes)}",
+                    stringResource(R.string.result_ram_change)
                 )
-                ResultStat(
-                    value = "≈${formatBytes(summary.ramFreedBytes)}",
-                    label = "RAM freed",
-                    color = MaterialTheme.colorScheme.tertiary
-                )
-                ResultStat(
-                    value = "${summary.durationMs / 1000}s",
-                    label = "Time taken",
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
+                ResultStat("${summary.durationMs / 1000}s", stringResource(R.string.result_time))
             }
             if (summary.failed > 0 || summary.skipped > 0) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "${summary.failed} failed • ${summary.skipped} skipped",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                        .copy(alpha = 0.7f)
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.ram_estimate_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
 
 @Composable
-private fun ResultStat(value: String, label: String, color: androidx.compose.ui.graphics.Color) {
+private fun ResultStat(value: String, label: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             value,
             style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.ExtraBold,
-            color = color,
             maxLines = 1
         )
         Text(
             label,
-            fontSize = 12.sp,
-            color = color.copy(alpha = 0.75f)
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
@@ -653,39 +945,56 @@ private fun LogPanel(
     onDownload: () -> Unit,
     onShare: () -> Unit
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    GroupSurface {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 52.dp)
                     .clickable(onClick = onToggle)
-                    .padding(12.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         stringResource(R.string.run_log, lines.size),
-                        fontWeight = FontWeight.SemiBold
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        stringResource(R.string.diagnostics_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (persistentCount > 0) {
                         Text(
-                            "Saved log: $persistentCount lines (all sessions)",
-                            fontSize = 11.sp,
+                            stringResource(R.string.diagnostics_saved, persistentCount),
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null)
+                Icon(
+                    if (expanded) Icons.Filled.KeyboardArrowUp
+                    else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(onClick = onDownload, modifier = Modifier.weight(1f)) {
-                    Text("Download log.json")
+                OutlinedButton(
+                    onClick = onDownload,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.diagnostics_download))
                 }
-                OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) {
-                    Text("Share")
+                OutlinedButton(
+                    onClick = onShare,
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.diagnostics_share))
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -693,18 +1002,17 @@ private fun LogPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .padding(bottom = 12.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(8.dp),
+                        .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    val tail = lines.takeLast(60)
-                    for (line in tail) {
+                    for (line in lines.takeLast(60)) {
                         Text(
                             line,
-                            fontSize = 11.sp,
+                            style = MaterialTheme.typography.bodySmall,
                             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -721,48 +1029,70 @@ private fun LogPanel(
 private fun AppRow(
     entry: AppEntry,
     checked: Boolean,
+    isFirst: Boolean,
+    isLast: Boolean,
     onToggle: () -> Unit,
     onWhitelist: () -> Unit
 ) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onToggle),
-        colors = CardDefaults.cardColors(
-            containerColor = if (checked) MaterialTheme.colorScheme.primaryContainer
-            else MaterialTheme.colorScheme.surface
-        )
+    val shape = RoundedCornerShape(
+        topStart = if (isFirst) 16.dp else 0.dp,
+        topEnd = if (isFirst) 16.dp else 0.dp,
+        bottomStart = if (isLast) 16.dp else 0.dp,
+        bottomEnd = if (isLast) 16.dp else 0.dp
+    )
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = shape,
+        color = if (checked) MaterialTheme.colorScheme.primaryContainer
+        else MaterialTheme.colorScheme.surface
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            AppIcon(drawable = entry.icon)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    entry.label,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    statusText(entry),
-                    fontSize = 12.sp,
-                    color = if (entry.isRunning) MaterialTheme.colorScheme.tertiary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 64.dp)
+                    .toggleable(
+                        value = checked,
+                        role = Role.Checkbox,
+                        onValueChange = { onToggle() }
+                    )
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppIcon(drawable = entry.icon)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        entry.label,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        statusText(entry),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (entry.isRunning) MaterialTheme.colorScheme.tertiary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onWhitelist) {
+                    Icon(
+                        Icons.Filled.Lock,
+                        contentDescription = stringResource(R.string.whitelist_action),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Checkbox(checked = checked, onCheckedChange = null)
+            }
+            if (!isLast) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 72.dp),
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
                 )
             }
-            IconButton(onClick = onWhitelist) {
-                Icon(
-                    Icons.Filled.Lock,
-                    contentDescription = stringResource(R.string.whitelist_action),
-                    tint = MaterialTheme.colorScheme.secondary
-                )
-            }
-            Checkbox(checked = checked, onCheckedChange = { onToggle() })
         }
     }
 }
@@ -796,7 +1126,7 @@ private fun AppIcon(drawable: Drawable?) {
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Filled.KeyboardArrowRight, null)
+            Icon(Icons.Filled.KeyboardArrowRight, contentDescription = null)
         }
     }
 }

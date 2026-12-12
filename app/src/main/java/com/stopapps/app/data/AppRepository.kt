@@ -79,6 +79,8 @@ class AppRepository(private val context: Context) {
      * - user-whitelisted packages
      * - packages still recorded as MIUI-invalid (stop attempt failed and no
      *   usage since the last stop run rehabilitated them)
+     * - system apps (FLAG_SYSTEM) when [includeSystemApps] is false; the
+     *   safety whitelist is excluded either way
      *
      * An app counts as "running" exactly like the reference app (AppSleep
      * 2.4, decompiled `v2.C2671c.a`): `PackageManager.getInstalledApplications(0)`
@@ -91,7 +93,10 @@ class AppRepository(private val context: Context) {
      * Per-app RAM comes from the process list and is best-effort: the OS
      * restricts process visibility, so many running apps report 0 kB.
      */
-    suspend fun loadApps(userWhitelist: Set<String>): List<AppEntry> {
+    suspend fun loadApps(
+        userWhitelist: Set<String>,
+        includeSystemApps: Boolean = true
+    ): List<AppEntry> {
         val selfPkg = context.packageName
         val launcherPkg = defaultLauncherPackage()
         val keyboardPkg = activeKeyboardPackage()
@@ -102,6 +107,10 @@ class AppRepository(private val context: Context) {
         exclusions += launcherPkg
         exclusions += keyboardPkg
         exclusions += userWhitelist
+        // Exclusions for the running set additionally include learned-
+        // invalid packages (filled in below); the All list uses only
+        // `exclusions`.
+        val runningExclusions = HashSet<String>(exclusions)
 
         val prefs = PrefsStore(context)
 
@@ -144,9 +153,10 @@ class AppRepository(private val context: Context) {
                 }
             val (stillInvalid, rehabilitated) =
                 RunningClassifier.rehabilitate(invalid, eventPkgs)
-            // Still-invalid packages are hidden from the list, like the
-            // reference adding them to its exclusion list.
-            exclusions += stillInvalid
+            // Still-invalid packages are excluded from the RUNNING set
+            // only: they remain visible in the All view as not running,
+            // so the All count stays truthful.
+            runningExclusions += stillInvalid
             // Persist the rehabilitation (reference `l2.h` transform).
             try {
                 prefs.removeMiInvalidPacks(rehabilitated)
@@ -175,8 +185,9 @@ class AppRepository(private val context: Context) {
                     flags = it.flags
                 )
             },
-            exclusions,
+            runningExclusions,
             AutoWhitelist.SYSTEM_PACKAGES,
+            includeSystemApps,
             ::hasLaunchIntent
         ).toHashSet()
 
@@ -192,10 +203,13 @@ class AppRepository(private val context: Context) {
             }
             if (pidToPkg.isNotEmpty()) {
                 val memInfos = am.getProcessMemoryInfo(pidToPkg.keys.toIntArray())
-                for (i in pidToPkg.keys.indices) {
-                    val pkg = pidToPkg.values.elementAt(i)
-                    val pss = memInfos[i].totalPss.toLong() // kB
-                    ramByPkg[pkg] = (ramByPkg[pkg] ?: 0L) + pss
+                val pkgs = pidToPkg.values.toList()
+                for (i in pkgs.indices) {
+                    if (i >= memInfos.size) break
+                    // totalPss is kB and can be negative/unknown for
+                    // processes we cannot inspect; never show negative RAM.
+                    val pss = memInfos[i].totalPss.toLong().coerceAtLeast(0L)
+                    ramByPkg[pkgs[i]] = (ramByPkg[pkgs[i]] ?: 0L) + pss
                 }
             }
         } catch (_: Exception) {
@@ -227,13 +241,22 @@ class AppRepository(private val context: Context) {
         // there is nothing to fix. No usage-recency window — the reference
         // has none and windowing shrank the list far below it.
         val out = ArrayList<AppEntry>(installed.size)
+        val seenPkgs = HashSet<String>(installed.size)
         for (ai in installed) {
             try {
                 val pkg = ai.packageName ?: continue
                 if (pkg.isEmpty()) continue
+                // Defensive: never emit duplicate rows for one package
+                // (the UI keys rows by package name).
+                if (!seenPkgs.add(pkg)) continue
                 if (pkg in exclusions) continue
                 if (pkg in AutoWhitelist.SYSTEM_PACKAGES) continue
                 if (!ai.enabled) continue
+                // "Include system apps" toggle off: hide system apps from
+                // both the All and Running views (the safety whitelist
+                // above applies regardless of the toggle).
+                val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                if (!includeSystemApps && isSystem) continue
                 // Launchable only, as before (the list came from a launcher
                 // query); the reference additionally requires this.
                 if (!hasLaunchIntent(pkg)) continue
@@ -248,7 +271,6 @@ class AppRepository(private val context: Context) {
                 } catch (_: Exception) {
                     null
                 }
-                val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 // isRunning: exactly the reference's candidate set.
                 val isRunning = pkg in runningPkgs
                 out += AppEntry(

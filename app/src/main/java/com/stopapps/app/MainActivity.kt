@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -26,6 +27,10 @@ class MainActivity : ComponentActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Edge-to-edge (enforced at targetSdk 36): transparent system bars,
+        // Compose Scaffold insets keep content clear of them. No orientation
+        // lock, so large screens / foldables can resize freely.
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         FileLogger.log("ui", "MainActivity.onCreate")
         if (Build.VERSION.SDK_INT >= 33) {

@@ -44,6 +44,16 @@ object RunningClassifier {
     const val FLAG_STOPPED: Int = 1 shl 21
 
     /**
+     * The `ApplicationInfo.FLAG_SYSTEM` bit (1 shl 0), set on apps that came
+     * with the system image (including updated system apps). Declared as a
+     * constant so this object stays JVM-testable.
+     */
+    const val FLAG_SYSTEM: Int = 1 shl 0
+
+    /** True when [flags] marks a system app (see [FLAG_SYSTEM]). */
+    fun isSystemApp(flags: Int): Boolean = (flags and FLAG_SYSTEM) != 0
+
+    /**
      * Default of the reference's `last_stopped_time` preference. Usage-event
      * rehabilitation only runs when the persisted value differs from this.
      */
@@ -66,6 +76,7 @@ object RunningClassifier {
         apps: List<InstalledApp>,
         exclusions: Set<String>,
         safetyList: Set<String>,
+        includeSystemApps: Boolean = true,
         hasLaunchIntent: (String) -> Boolean
     ): List<String> {
         val out = ArrayList<String>()
@@ -76,6 +87,9 @@ object RunningClassifier {
             if (pkg in safetyList) continue
             if (!app.enabled) continue
             if ((app.flags and FLAG_STOPPED) != 0) continue
+            // User toggle: hide system apps entirely when off. The safety
+            // list above applies either way.
+            if (!includeSystemApps && isSystemApp(app.flags)) continue
             if (!hasLaunchIntent(pkg)) continue
             out += pkg
         }

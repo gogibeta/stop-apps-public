@@ -128,14 +128,28 @@ object FileLogger {
         return File(d, FILE_NAME)
     }
 
+    // lineCount cache keyed by file lengths: the UI polls this every
+    // 1.5 s, and re-reading up to 10 MB of log each tick is wasted IO.
+    private var cachedLineCount: Long = -1
+    private var cachedLengths: Pair<Long, Long> = -1L to -1L
+
     /** Number of JSON lines currently stored (live file + rotated backup). */
+    @Synchronized
     fun lineCount(): Long {
         return try {
-            var n = 0L
-            for (name in arrayOf(FILE_NAME, PREV_NAME)) {
-                val f = dir?.let { File(it, name) } ?: continue
-                if (f.exists()) f.forEachLine { n++ }
+            val files = arrayOf(FILE_NAME, PREV_NAME).map { name ->
+                dir?.let { File(it, name) }
             }
+            val lengths = (files[0]?.length() ?: 0L) to (files[1]?.length() ?: 0L)
+            if (lengths == cachedLengths && cachedLineCount >= 0) {
+                return cachedLineCount
+            }
+            var n = 0L
+            for (f in files) {
+                if (f != null && f.exists()) f.forEachLine { n++ }
+            }
+            cachedLengths = lengths
+            cachedLineCount = n
             n
         } catch (_: Exception) {
             -1

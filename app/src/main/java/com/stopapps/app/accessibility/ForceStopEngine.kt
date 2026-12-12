@@ -88,7 +88,9 @@ class ForceStopEngine(private val appContext: Context) {
          */
         val ramFreedBytes: Long = 0L,
         /** Wall-clock time the run took, in milliseconds. */
-        val durationMs: Long = 0L
+        val durationMs: Long = 0L,
+        /** True when the user cancelled; lists hold partial results. */
+        val cancelled: Boolean = false
     )
 
     private enum class Stage { IDLE, WAIT_FORCE_STOP, WAIT_CONFIRM }
@@ -105,6 +107,20 @@ class ForceStopEngine(private val appContext: Context) {
     private var job: kotlinx.coroutines.Job? = null
     private var listener: Listener? = null
     private var turbo = false
+
+    /**
+     * Incremented on every [start]. A cancelled run's job can still be
+     * unwinding when the user immediately starts a new run; without this
+     * guard the old job's finish/reporting would clobber the new run's
+     * state (running=false, stage, attempt signal) and fire the new
+     * listener with the old run's results.
+     */
+    @Volatile
+    private var runGeneration = 0
+
+    /** Generation cancelled via [cancel], so its partial result is reported as cancelled. */
+    @Volatile
+    private var cancelledGeneration = -1
 
     private var stage = Stage.IDLE
     private var targetPkg = ""
@@ -170,17 +186,19 @@ class ForceStopEngine(private val appContext: Context) {
         // setServiceInfo() unbinds the service. Events are ignored here
         // while running == false.
         val queue = AutomationPolicy.orderQueue(packages.toList())
+        val generation = ++runGeneration
         job = scope.launch {
             try {
-                runQueue(queue)
+                runQueue(queue, generation)
             } finally {
-                finish()
+                finish(generation)
             }
         }
         return true
     }
 
     fun cancel() {
+        cancelledGeneration = runGeneration
         running = false
         try {
             job?.cancel()
@@ -188,7 +206,7 @@ class ForceStopEngine(private val appContext: Context) {
         }
     }
 
-    private suspend fun runQueue(queue: List<String>) {
+    private suspend fun runQueue(queue: List<String>, generation: Int) {
         val t0 = System.currentTimeMillis()
         val memBefore = availMemBytes()
         val stopped = mutableListOf<String>()
@@ -196,13 +214,19 @@ class ForceStopEngine(private val appContext: Context) {
         val skipped = mutableListOf<String>()
         val invalid = mutableListOf<String>()
         for ((index, pkg) in queue.withIndex()) {
-            if (!running) break
+            if (!running || generation != runGeneration) break
             targetPkg = pkg
             currentPackage = pkg
             listener?.onProgress(index, queue.size, pkg)
             listener?.onLog("# ${index + 1}/${queue.size} ${appLabel(pkg)}")
-            val (outcome, markInvalid) = stopOnePackage(pkg)
+            val (outcome, markInvalid) = stopOnePackage(pkg, generation)
+            // Superseded by a newer run while this package was in flight:
+            // report nothing and touch no shared state.
+            if (generation != runGeneration) return
             if (markInvalid) invalid += pkg
+            // Cancelled mid-attempt: the in-flight package neither stopped
+            // nor failed — don't count it either way.
+            if (generation == cancelledGeneration) break
             when (outcome) {
                 PackageOutcome.STOPPED -> {
                     stopped += pkg
@@ -218,16 +242,37 @@ class ForceStopEngine(private val appContext: Context) {
                 }
             }
             currentPackage = null
-            if (running && index < queue.size - 1) {
+            if (running && generation == runGeneration && index < queue.size - 1) {
                 val delayMs = AutomationPolicy.interDelayMs(turbo)
                 FileLogger.log("engine", "inter-package delay ${delayMs}ms before ${queue[index + 1]}")
-                delay(delayMs)
+                try {
+                    delay(delayMs)
+                } catch (_: CancellationException) {
+                    // Cancel during the pause: fall through and report the
+                    // partial result as cancelled, exactly like a cancel
+                    // during an attempt.
+                    break
+                }
             }
         }
-        listener?.onProgress(queue.size, queue.size, null)
-        val ramFreed = availMemBytes().let { after ->
-            if (memBefore > 0 && after > 0) after - memBefore else 0L
+        if (generation != runGeneration) return
+        val cancelled = generation == cancelledGeneration
+        if (!cancelled) listener?.onProgress(queue.size, queue.size, null)
+        // Let the system actually reclaim the stopped processes before the
+        // after-reading; measuring in the same instant as the last OK tap
+        // systematically undercounts. Same in both modes.
+        if (stopped.isNotEmpty()) {
+            try {
+                delay(RAM_SETTLE_MS)
+            } catch (_: CancellationException) {
+                // Cancelled while settling: still report partial results.
+            }
         }
+        val ramFreed = AutomationPolicy.clampRamFreedBytes(
+            availBefore = memBefore,
+            availAfter = availMemBytes(),
+            totalRam = totalMemBytes()
+        )
         val durationMs = System.currentTimeMillis() - t0
         FileLogger.log(
             "engine", "run finished",
@@ -236,22 +281,33 @@ class ForceStopEngine(private val appContext: Context) {
                 "duration_s" to (durationMs / 1000L).toString()
             )
         )
-        listener?.onFinished(RunResult(stopped, failed, skipped, invalid, ramFreed, durationMs))
+        // Mark not-running before the callback so an immediate second run
+        // is never refused as "already running".
+        running = false
+        currentPackage = null
+        listener?.onFinished(
+            RunResult(stopped, failed, skipped, invalid, ramFreed, durationMs, cancelled)
+        )
     }
 
     /** Current device available RAM in bytes, or 0 when unreadable. */
-    private fun availMemBytes(): Long {
+    private fun availMemBytes(): Long = memInfo()?.availMem ?: 0L
+
+    /** Total device RAM in bytes, or 0 when unreadable. */
+    private fun totalMemBytes(): Long = memInfo()?.totalMem ?: 0L
+
+    private fun memInfo(): ActivityManager.MemoryInfo? {
         return try {
             val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val mi = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(mi)
-            mi.availMem
+            ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
         } catch (_: Exception) {
-            0L
+            null
         }
     }
 
-    private fun finish() {
+    private fun finish(generation: Int) {
+        // A superseded run must not clear the newer run's state.
+        if (generation != runGeneration) return
         running = false
         currentPackage = null
         stage = Stage.IDLE
@@ -297,11 +353,14 @@ class ForceStopEngine(private val appContext: Context) {
      * hidden from the running list until usage events rehabilitate it.
      * Applies on all OEMs (vivo, MIUI, ...).
      */
-    private suspend fun stopOnePackage(pkg: String): Pair<PackageOutcome, Boolean> {
+    private suspend fun stopOnePackage(
+        pkg: String,
+        generation: Int
+    ): Pair<PackageOutcome, Boolean> {
         var retried = false
         var invalid = false
         while (true) {
-            if (!running) return PackageOutcome.FAILED to false
+            if (!running || generation != runGeneration) return PackageOutcome.FAILED to false
             stage = Stage.WAIT_FORCE_STOP
             attemptSignal = CompletableDeferred()
             openAppDetails(pkg)
@@ -337,8 +396,8 @@ class ForceStopEngine(private val appContext: Context) {
                 } catch (_: CancellationException) {
                     return PackageOutcome.FAILED to false
                 }
-                rebindSignal = null
-                if (rebound && running) {
+                if (generation == runGeneration) rebindSignal = null
+                if (rebound && running && generation == runGeneration) {
                     listener?.onLog("  [dbg] service rebound, retrying ${appLabel(pkg)}")
                     FileLogger.log("engine", "service rebound, retrying $pkg")
                     retried = true
@@ -522,8 +581,16 @@ class ForceStopEngine(private val appContext: Context) {
             // Content-change events are part of the static XML mask, so the
             // confirmation dialog is observed the moment it appears — no
             // runtime toggle needed (runtime toggles unbind the service).
+            val generation = runGeneration
             scope.launch {
                 delay(AutomationPolicy.preForceStopDelayMs(turbo))
+                // Cancelled (or superseded by a newer run) during the
+                // pre-click delay: do not click, and do not touch the
+                // newer run's stage.
+                if (!running || generation != runGeneration) {
+                    try { button.recycle() } catch (_: Exception) {}
+                    return@launch
+                }
                 val clickResult = try {
                     withContext(Dispatchers.Main) {
                         button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -581,8 +648,15 @@ class ForceStopEngine(private val appContext: Context) {
             // Content-change events stay in the static mask for the whole
             // run; no runtime toggle (toggles unbind the service).
             stage = Stage.IDLE
+            val generation = runGeneration
             scope.launch {
                 delay(AutomationPolicy.preClickDelayMs(turbo))
+                // Cancelled/superseded during the delay: don't click OK,
+                // and never complete a newer run's attempt signal.
+                if (!running || generation != runGeneration) {
+                    try { ok.recycle() } catch (_: Exception) {}
+                    return@launch
+                }
                 val clickResult = try {
                     withContext(Dispatchers.Main) {
                         ok.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -822,5 +896,8 @@ class ForceStopEngine(private val appContext: Context) {
          * covers the observed range without hanging forever.
          */
         private const val REBIND_WAIT_MS = 60000L
+
+        /** Settle time before the after-run available-RAM reading. */
+        private const val RAM_SETTLE_MS = 600L
     }
 }

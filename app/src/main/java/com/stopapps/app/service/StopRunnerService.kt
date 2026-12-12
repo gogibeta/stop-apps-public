@@ -87,9 +87,17 @@ class StopRunnerService : Service() {
         )
         when (intent?.action) {
             ACTION_CANCEL -> {
-                engine?.cancel()
-                RunProgress.clear()
-                stopSelf()
+                if (engine?.running == true) {
+                    // Let the engine report its partial (cancelled) result:
+                    // onFinished persists learned-invalid apps, returns the
+                    // user to the app, and stops this service. Stopping
+                    // here would cancel that work mid-flight.
+                    engine?.cancel()
+                    RunProgress.clear()
+                } else {
+                    RunProgress.clear()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -136,46 +144,16 @@ class StopRunnerService : Service() {
                 // Run over: drop the progress overlay.
                 RunProgress.clear()
                 scope.launch {
-                    val text = getString(
-                        R.string.notif_done_text,
-                        result.stopped.size,
-                        result.failed.size,
-                        result.skipped.size,
-                        formatBytes(result.ramFreedBytes)
-                    )
-                    notifySummary(getString(R.string.notif_done_title), text)
-                    // Machine-readable completion marker for the UI card and
-                    // logcat-based testing (CI emulator run and on-device
-                    // debugging).
-                    RunLog.append(
-                        "[dbg] " + formatRunMarker(
-                            result.stopped.size,
-                            result.failed.size,
-                            result.skipped.size,
-                            result.ramFreedBytes,
-                            result.durationMs,
-                            turbo
-                        )
-                    )
-                    FileLogger.log(
-                        "service", "run finished",
-                        data = mapOf(
-                            "stopped" to result.stopped.size.toString(),
-                            "failed" to result.failed.size.toString(),
-                            "skipped" to result.skipped.size.toString(),
-                            "invalid" to result.invalid.size.toString(),
-                            "ram_freed_mb" to (result.ramFreedBytes / 1_048_576L).toString(),
-                            "duration_s" to (result.durationMs / 1000L).toString()
-                        )
-                    )
-                    // Record when this run finished: the app list uses it as
-                    // the reference's `last_stopped_time` for MIUI-invalid
-                    // rehabilitation. Only for a genuine run.
-                    // Packages the engine marked MIUI-invalid (disabled
-                    // "Force stop" on MIUI, reference `INVALID_PACK`) are
-                    // persisted as `mi_invalid_packs`: they stay hidden
+                    // Persist learning FIRST, before the completion marker:
+                    // the UI reloads the list when it sees the marker, and
+                    // learned-invalid apps must already be recorded or they
+                    // would briefly resurrect in the Running list.
+                    // Packages the engine marked invalid (disabled
+                    // "Force stop", reference `INVALID_PACK`) stay hidden
                     // from the running list until usage events
-                    // rehabilitate them.
+                    // rehabilitate them. last_stopped_time anchors that
+                    // rehabilitation window. Only for a genuine run; a
+                    // cancelled run still persists what it learned.
                     if (genuineRun) {
                         try {
                             val store = PrefsStore(applicationContext)
@@ -183,6 +161,42 @@ class StopRunnerService : Service() {
                             store.addMiInvalidPacks(result.invalid)
                         } catch (_: Exception) {
                         }
+                    }
+                    FileLogger.log(
+                        "service", "run finished",
+                        data = mapOf(
+                            "stopped" to result.stopped.size.toString(),
+                            "failed" to result.failed.size.toString(),
+                            "skipped" to result.skipped.size.toString(),
+                            "invalid" to result.invalid.size.toString(),
+                            "cancelled" to result.cancelled.toString(),
+                            "ram_freed_mb" to (result.ramFreedBytes / 1_048_576L).toString(),
+                            "duration_s" to (result.durationMs / 1000L).toString()
+                        )
+                    )
+                    if (!result.cancelled) {
+                        val text = getString(
+                            R.string.notif_done_text,
+                            result.stopped.size,
+                            result.failed.size,
+                            result.skipped.size,
+                            formatBytes(result.ramFreedBytes)
+                        )
+                        notifySummary(getString(R.string.notif_done_title), text)
+                        // Machine-readable completion marker for the UI card
+                        // and logcat-based testing. Appended only after
+                        // persistence above, and never for a cancelled run
+                        // (no success card for a run the user stopped).
+                        RunLog.append(
+                            "[dbg] " + formatRunMarker(
+                                result.stopped.size,
+                                result.failed.size,
+                                result.skipped.size,
+                                result.ramFreedBytes,
+                                result.durationMs,
+                                turbo
+                            )
+                        )
                     }
                     // Return the user to the app. After the last OK click we are
                     // sitting on the last App info screen, so without this

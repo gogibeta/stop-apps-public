@@ -40,6 +40,17 @@ jobs:
           name: app-release-unsigned
           path: app/build/outputs/apk/release/app-release-unsigned.apk
 
+      # Play-ready App Bundle (unsigned here; sign with the upload key
+      # before Play Console upload — no keystore/password in CI).
+      - name: Build release AAB (Play bundle)
+        run: ./gradlew :app:bundleRelease --stacktrace
+
+      - name: Upload release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-aab-unsigned
+          path: app/build/outputs/bundle/release/app-release.aab
+
   emulator-test:
     needs: build
     # x86_64 Linux boots under software emulation in ~8 min (proven by

@@ -6,15 +6,15 @@ plugins {
 
 android {
     namespace = "com.stopapps.app"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.stopapps.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 11
-        versionName = "1.6.2"
+        targetSdk = 36
+        versionCode = 12
+        versionName = "1.6.3"
 
         // Keep only English strings: drops all other locales' resources.
         resourceConfigurations += "en"
@@ -65,6 +65,13 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            // Keep native libs uncompressed and page-aligned in the APK/AAB
+            // (16 KB page-size readiness; dependency .so files are already
+            // ELF-aligned to 0x4000 — verified 2026-12-12). Local APK
+            // signing must use `zipalign -P 16` to preserve zip alignment.
+            useLegacyPackaging = false
         }
     }
 }

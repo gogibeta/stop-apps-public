@@ -56,13 +56,34 @@ fun parseRunSummary(marker: String): RunSummary? {
     )
 }
 
+/**
+ * Whether the UI should react to a run-finished [marker] it just observed:
+ * exactly once per marker. A null marker (log cleared for a new run) never
+ * reacts and resets the caller's seen-marker, so an identical repeat result
+ * still counts as new. Dismissing the result card must not re-trigger it.
+ */
+fun shouldReactToRunMarker(marker: String?, lastSeenMarker: String?): Boolean =
+    marker != null && marker != lastSeenMarker
+
+/**
+ * Selection after a run completes: every package the run attempted is
+ * deselected (stopped apps must not stay selected for an accidental second
+ * run); selections made for other apps are untouched.
+ */
+fun selectionAfterRun(selection: Set<String>, attempted: Set<String>): Set<String> =
+    selection - attempted
+
 /** Human-friendly byte count, e.g. "42 MB", "1.50 GB". Never negative. */
 fun formatBytes(bytes: Long): String {
     val b = bytes.coerceAtLeast(0L)
     val gb = b / 1_073_741_824.0
-    if (gb >= 1) return String.format(Locale.US, "%.2f GB", gb)
     val mb = b / 1_048_576.0
-    if (mb >= 1) return String.format(Locale.US, "%.0f MB", mb)
     val kb = b / 1024.0
-    return String.format(Locale.US, "%.0f KB", kb)
+    // Promote at the rounding boundary so 999.6 MB reads "0.98 GB",
+    // never "1000 MB" (same for KB -> MB).
+    return when {
+        mb >= 999.5 -> String.format(Locale.US, "%.2f GB", gb)
+        kb >= 999.5 -> String.format(Locale.US, "%.0f MB", mb)
+        else -> String.format(Locale.US, "%.0f KB", kb)
+    }
 }

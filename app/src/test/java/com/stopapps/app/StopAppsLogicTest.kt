@@ -300,6 +300,80 @@ class StopAppsLogicTest {
         )
     }
 
+    // ---------- "Include system apps" toggle ----------
+
+    @Test
+    fun classifier_flagSystem_matchesAndroidBit() {
+        assertEquals(1, RunningClassifier.FLAG_SYSTEM)
+        assertTrue(RunningClassifier.isSystemApp(RunningClassifier.FLAG_SYSTEM))
+        // Updated system apps keep FLAG_SYSTEM alongside other bits.
+        assertTrue(
+            RunningClassifier.isSystemApp(
+                RunningClassifier.FLAG_SYSTEM or RunningClassifier.FLAG_STOPPED
+            )
+        )
+        assertFalse(RunningClassifier.isSystemApp(0))
+        assertFalse(RunningClassifier.isSystemApp(RunningClassifier.FLAG_STOPPED))
+    }
+
+    @Test
+    fun classifier_filterRunning_includeSystemAppsOn_keepsSystemApps() {
+        val apps = listOf(
+            installedApp("com.a"),
+            installedApp("com.sys", flags = RunningClassifier.FLAG_SYSTEM)
+        )
+        assertEquals(
+            listOf("com.a", "com.sys"),
+            RunningClassifier.filterRunning(
+                apps, emptySet(), emptySet(), includeSystemApps = true) { true }
+        )
+        // Default preserves the pre-toggle behavior.
+        assertEquals(
+            listOf("com.a", "com.sys"),
+            RunningClassifier.filterRunning(apps, emptySet(), emptySet()) { true }
+        )
+    }
+
+    @Test
+    fun classifier_filterRunning_includeSystemAppsOff_dropsSystemApps() {
+        val apps = listOf(
+            installedApp("com.a"),
+            installedApp("com.sys", flags = RunningClassifier.FLAG_SYSTEM),
+            installedApp(
+                "com.sysupdated",
+                flags = RunningClassifier.FLAG_SYSTEM or (1 shl 7) // FLAG_UPDATED_SYSTEM_APP
+            ),
+            installedApp("com.b")
+        )
+        assertEquals(
+            listOf("com.a", "com.b"),
+            RunningClassifier.filterRunning(
+                apps, emptySet(), emptySet(), includeSystemApps = false) { true }
+        )
+    }
+
+    @Test
+    fun classifier_filterRunning_systemToggleOff_safetyListStillExcluded() {
+        // Safety-whitelisted packages stay out regardless of the toggle,
+        // and non-system safety entries are not resurrected by it.
+        val apps = listOf(
+            installedApp("com.android.systemui", flags = RunningClassifier.FLAG_SYSTEM),
+            installedApp("com.safety.user"),
+            installedApp("com.a")
+        )
+        val safety = setOf("com.android.systemui", "com.safety.user")
+        assertEquals(
+            listOf("com.a"),
+            RunningClassifier.filterRunning(
+                apps, emptySet(), safety, includeSystemApps = false) { true }
+        )
+        assertEquals(
+            listOf("com.a"),
+            RunningClassifier.filterRunning(
+                apps, emptySet(), safety, includeSystemApps = true) { true }
+        )
+    }
+
     @Test
     fun classifier_filterRunning_noRecencyWindow_zeroUsageStillRunning() {
         // 7-vs-16 regression: running status must NOT depend on usage
@@ -499,6 +573,106 @@ class StopAppsLogicTest {
     fun runMarker_rejectsGarbage() {
         assertEquals(null, com.stopapps.app.ui.parseRunSummary("hello world"))
         assertEquals(null, com.stopapps.app.ui.parseRunSummary(""))
+    }
+
+    // ---------- RAM delta honesty ----------
+
+    @Test
+    fun ramFreed_normalDelta() {
+        val gb = 1_073_741_824L
+        assertEquals(
+            200L * 1_048_576L,
+            AutomationPolicy.clampRamFreedBytes(2 * gb, 2 * gb + 200L * 1_048_576L, 8 * gb)
+        )
+    }
+
+    @Test
+    fun ramFreed_negativeDeltaClampedToZero() {
+        val gb = 1_073_741_824L
+        // Other apps consumed memory during the run: never negative "freed".
+        assertEquals(0L, AutomationPolicy.clampRamFreedBytes(3 * gb, 2 * gb, 8 * gb))
+    }
+
+    @Test
+    fun ramFreed_absurdDeltaClampedToTotalRam() {
+        val gb = 1_073_741_824L
+        assertEquals(8 * gb, AutomationPolicy.clampRamFreedBytes(1 * gb, 100 * gb, 8 * gb))
+    }
+
+    @Test
+    fun ramFreed_unknownReadingsYieldZero() {
+        val gb = 1_073_741_824L
+        assertEquals(0L, AutomationPolicy.clampRamFreedBytes(0, 2 * gb, 8 * gb))
+        assertEquals(0L, AutomationPolicy.clampRamFreedBytes(2 * gb, 0, 8 * gb))
+        assertEquals(0L, AutomationPolicy.clampRamFreedBytes(2 * gb, 3 * gb, 0))
+    }
+
+    // ---------- Run-finished UI state ----------
+
+    @Test
+    fun runMarker_reactsExactlyOncePerMarker() {
+        val marker = "[dbg] run finished: stopped=3 failed=0 skipped=0"
+        assertTrue(com.stopapps.app.ui.shouldReactToRunMarker(marker, null))
+        // Dismissing the card does not re-trigger: same marker, already seen.
+        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(marker, marker))
+        // No marker (log cleared for a new run) never reacts.
+        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(null, marker))
+        assertFalse(com.stopapps.app.ui.shouldReactToRunMarker(null, null))
+        // Identical repeat result after a clear counts as new again.
+        assertTrue(com.stopapps.app.ui.shouldReactToRunMarker(marker, null))
+    }
+
+    @Test
+    fun selectionAfterRun_deselectsAttemptedKeepsOthers() {
+        assertEquals(
+            setOf("com.keep"),
+            com.stopapps.app.ui.selectionAfterRun(
+                selection = setOf("com.a", "com.b", "com.keep"),
+                attempted = setOf("com.a", "com.b")
+            )
+        )
+        assertEquals(
+            emptySet<String>(),
+            com.stopapps.app.ui.selectionAfterRun(setOf("com.a"), setOf("com.a"))
+        )
+        assertEquals(
+            setOf("com.a"),
+            com.stopapps.app.ui.selectionAfterRun(setOf("com.a"), emptySet())
+        )
+    }
+
+    @Test
+    fun policy_queueDedupesPackages() {
+        // A package is attempted at most once per run, so the summary
+        // counts always sum to the queue size.
+        assertEquals(
+            listOf("com.a", "com.b", "com.android.chrome"),
+            AutomationPolicy.orderQueue(
+                listOf("com.a", "com.b", "com.a", "com.android.chrome", "com.b")
+            )
+        )
+        assertEquals(
+            listOf("com.a"),
+            AutomationPolicy.orderQueue(listOf("com.a", "com.a"))
+        )
+    }
+
+    @Test
+    fun formatBytes_boundariesPromoteInsteadOf1000() {
+        // 999.6 MB must read as GB, never "1000 MB".
+        assertEquals(
+            "0.98 GB",
+            com.stopapps.app.ui.formatBytes((999.6 * 1_048_576).toLong())
+        )
+        assertEquals(
+            "1 MB",
+            com.stopapps.app.ui.formatBytes((999.6 * 1024).toLong())
+        )
+        assertEquals("0 KB", com.stopapps.app.ui.formatBytes(0L))
+        assertEquals(
+            "1.00 GB",
+            com.stopapps.app.ui.formatBytes(1_073_741_824L)
+        )
     }
 
     @Test
