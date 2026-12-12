@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +24,7 @@ class PrefsStore(private val context: Context) {
         private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
         private val KEY_ACCESSIBILITY_CONSENT = booleanPreferencesKey("accessibility_consent")
         private val KEY_LAST_STOPPED = longPreferencesKey("last_stopped_time")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
 
         /**
          * Packages whose stop attempt found a disabled "Force stop" button
@@ -39,6 +41,10 @@ class PrefsStore(private val context: Context) {
 
     val turbo: Flow<Boolean> =
         context.prefs.data.map { it[KEY_TURBO] ?: false }
+
+    /** Appearance choice: "system" (default), "light", or "dark". */
+    val themeMode: Flow<String> =
+        context.prefs.data.map { it[KEY_THEME_MODE] ?: "system" }
 
     /**
      * Whether launchable system apps appear in the list. Defaults to true,
@@ -89,6 +95,10 @@ class PrefsStore(private val context: Context) {
 
     suspend fun setTurbo(enabled: Boolean) {
         context.prefs.edit { it[KEY_TURBO] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        context.prefs.edit { it[KEY_THEME_MODE] = mode }
     }
 
     suspend fun setIncludeSystemApps(enabled: Boolean) {

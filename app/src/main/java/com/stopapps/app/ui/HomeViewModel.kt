@@ -49,6 +49,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val _turbo = MutableStateFlow(false)
     val turbo: StateFlow<Boolean> = _turbo.asStateFlow()
 
+    /** Appearance choice: "system" (default), "light", or "dark". */
+    private val _themeMode = MutableStateFlow("system")
+    val themeMode: StateFlow<String> = _themeMode.asStateFlow()
+
     /** "Include system apps" toggle; defaults on (pre-toggle behavior). */
     private val _includeSystemApps = MutableStateFlow(true)
     val includeSystemApps: StateFlow<Boolean> = _includeSystemApps.asStateFlow()
@@ -118,6 +122,9 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             prefs.turbo.collect { _turbo.value = it }
+        }
+        viewModelScope.launch {
+            prefs.themeMode.collect { _themeMode.value = it }
         }
         viewModelScope.launch {
             prefs.includeSystemApps.collect { _includeSystemApps.value = it }
@@ -291,6 +298,12 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setTurbo(enabled: Boolean) {
         viewModelScope.launch { prefs.setTurbo(enabled) }
+    }
+
+    fun setThemeMode(mode: String) {
+        // Reflect immediately so the theme flips without waiting on disk.
+        _themeMode.value = mode
+        viewModelScope.launch { prefs.setThemeMode(mode) }
     }
 
     fun setIncludeSystemApps(enabled: Boolean) {

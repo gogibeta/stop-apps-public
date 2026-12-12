@@ -75,7 +75,18 @@
     <string name="select_hint">Select apps from the list below to enable this button.</string>
     <string name="cancel_run">Cancel run</string>
 
+    <!-- Theme -->
+    <string name="theme_title">Theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+
     <!-- About -->
+    <string name="about_title">About</string>
+    <string name="about_how_it_works_title">How it works</string>
+    <string name="about_how_it_works">Android has no button to force-stop several apps at once. When you start a run, Stop Apps opens each selected app\'s system App info screen and taps “Force stop” and “OK” for you, using the accessibility service you turned on. Apps on your whitelist are always skipped. Results are best-effort: Android decides what each app actually releases, and some apps restart themselves.</string>
+    <string name="about_accessibility_title">Accessibility use</string>
+    <string name="about_keep_alive_title">Keep the service alive (vivo / OriginOS)</string>
     <string name="privacy_policy">Privacy policy</string>
     <string name="privacy_policy_not_set">Privacy policy link is not set yet.</string>
     <string name="version">Version</string>

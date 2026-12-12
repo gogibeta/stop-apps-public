@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.net.Uri
 import android.provider.Settings
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
@@ -42,6 +42,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -80,7 +82,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.stopapps.app.R
 import com.stopapps.app.data.AppEntry
-import com.stopapps.app.data.AppLinks
 import com.stopapps.app.service.RunProgress
 
 /**
@@ -95,7 +96,8 @@ import com.stopapps.app.service.RunProgress
 @Composable
 fun HomeScreen(
     vm: HomeViewModel = viewModel(),
-    onOpenWhitelist: () -> Unit
+    onOpenWhitelist: () -> Unit,
+    onOpenAbout: () -> Unit
 ) {
     val context = LocalContext.current
     val apps by vm.apps.collectAsState()
@@ -103,6 +105,7 @@ fun HomeScreen(
     val loading by vm.loading.collectAsState()
     val selection by vm.selection.collectAsState()
     val turbo by vm.turbo.collectAsState()
+    val themeMode by vm.themeMode.collectAsState()
     val includeSystemApps by vm.includeSystemApps.collectAsState()
     val running by vm.running.collectAsState()
     val progress by vm.progress.collectAsState()
@@ -152,14 +155,6 @@ fun HomeScreen(
                     e.packageName.contains(query, ignoreCase = true))
         }
     }
-    val versionName = remember {
-        try {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -245,8 +240,11 @@ fun HomeScreen(
                         running = running,
                         turbo = turbo,
                         includeSystemApps = includeSystemApps,
+                        themeMode = themeMode,
                         onTurboChange = vm::setTurbo,
-                        onIncludeSystemAppsChange = vm::setIncludeSystemApps
+                        onIncludeSystemAppsChange = vm::setIncludeSystemApps,
+                        onThemeModeChange = vm::setThemeMode,
+                        onOpenAbout = onOpenAbout
                     )
                 }
                 item { Spacer(Modifier.height(8.dp)) }
@@ -364,34 +362,6 @@ fun HomeScreen(
                     }
                 }
 
-                // ---- about ----
-                item { Spacer(Modifier.height(16.dp)) }
-                item { SectionHeader(stringResource(R.string.section_about)) }
-                item {
-                    AboutGroup(
-                        versionName = versionName,
-                        onPrivacyPolicy = {
-                            if (AppLinks.isPrivacyPolicyConfigured) {
-                                try {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(AppLinks.PRIVACY_POLICY_URL))
-                                            .apply { addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    ) }
-                                    )
-                                } catch (_: Exception) {
-                                }
-                            } else {
-                                android.widget.Toast.makeText(
-                                    context,
-                                    R.string.privacy_policy_not_set,
-                                    android.widget.Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    )
-                }
                 item { Spacer(Modifier.height(32.dp)) }
             }
 
@@ -732,8 +702,11 @@ private fun SettingsGroup(
     running: Boolean,
     turbo: Boolean,
     includeSystemApps: Boolean,
+    themeMode: String,
     onTurboChange: (Boolean) -> Unit,
-    onIncludeSystemAppsChange: (Boolean) -> Unit
+    onIncludeSystemAppsChange: (Boolean) -> Unit,
+    onThemeModeChange: (String) -> Unit,
+    onOpenAbout: () -> Unit
 ) {
     GroupSurface {
         SettingToggleRow(
@@ -751,6 +724,78 @@ private fun SettingsGroup(
             enabled = !running,
             onCheckedChange = onIncludeSystemAppsChange
         )
+        GroupDivider()
+        ThemeRow(themeMode = themeMode, onThemeModeChange = onThemeModeChange)
+        GroupDivider()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clickable(onClick = onOpenAbout)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Text(
+                stringResource(R.string.about_title),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                Icons.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/** Appearance row: current choice on the right, dropdown to change it. */
+@Composable
+private fun ThemeRow(themeMode: String, onThemeModeChange: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val options = listOf(
+        "system" to R.string.theme_system,
+        "light" to R.string.theme_light,
+        "dark" to R.string.theme_dark
+    )
+    val currentLabel = options.firstOrNull { it.first == themeMode }?.second
+        ?: R.string.theme_system
+    Box {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clickable { expanded = true }
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Text(
+                stringResource(R.string.theme_title),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                stringResource(currentLabel),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (mode, labelRes) ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(labelRes)) },
+                    onClick = {
+                        expanded = false
+                        onThemeModeChange(mode)
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -834,50 +879,6 @@ private fun RunButton(
                     modifier = Modifier.padding(start = 16.dp)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun AboutGroup(versionName: String, onPrivacyPolicy: () -> Unit) {
-    GroupSurface {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .clickable(onClick = onPrivacyPolicy)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            Text(
-                stringResource(R.string.privacy_policy),
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.weight(1f)
-            )
-            Icon(
-                Icons.Filled.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        GroupDivider()
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            Text(
-                stringResource(R.string.version),
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                versionName,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }

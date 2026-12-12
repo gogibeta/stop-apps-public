@@ -8,11 +8,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.stopapps.app.ui.AboutScreen
 import com.stopapps.app.ui.HomeScreen
 import com.stopapps.app.ui.HomeViewModel
 import com.stopapps.app.ui.StopAppsTheme
@@ -38,16 +42,30 @@ class MainActivity : ComponentActivity() {
             if (!granted) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         setContent {
-            StopAppsTheme {
+            // Create the ViewModel before the theme wrapper so the saved
+            // appearance choice can drive the theme.
+            val vm: HomeViewModel = viewModel()
+            val themeMode by vm.themeMode.collectAsState()
+            val darkTheme = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            StopAppsTheme(darkTheme = darkTheme) {
                 val nav = rememberNavController()
-                // Share one ViewModel across both destinations.
-                val vm: HomeViewModel = viewModel()
                 NavHost(navController = nav, startDestination = "home") {
                     composable("home") {
-                        HomeScreen(vm = vm, onOpenWhitelist = { nav.navigate("whitelist") })
+                        HomeScreen(
+                            vm = vm,
+                            onOpenWhitelist = { nav.navigate("whitelist") },
+                            onOpenAbout = { nav.navigate("about") }
+                        )
                     }
                     composable("whitelist") {
                         WhitelistScreen(vm = vm, onBack = { nav.popBackStack() })
+                    }
+                    composable("about") {
+                        AboutScreen(onBack = { nav.popBackStack() })
                     }
                 }
             }
@@ -55,4 +73,3 @@ class MainActivity : ComponentActivity() {
     }
 
 }
-
