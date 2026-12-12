@@ -568,8 +568,11 @@ class ForceStopEngine(private val appContext: Context) {
         try {
             val t = ((node.text?.toString() ?: "") + " " +
                 (node.contentDescription?.toString() ?: "")).lowercase()
+            // Only delete-confirmation phrases, never button labels
+            // like "Clear storage" that appear on normal screens.
             if ("delete app data" in t || "permanently deleted" in t ||
-                "clear storage" in t || "erase all data" in t
+                "erase all data" in t ||
+                "all app data will be deleted" in t
             ) return true
             for (i in 0 until node.childCount) {
                 val child = try {
