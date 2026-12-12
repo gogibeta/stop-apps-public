@@ -13,8 +13,8 @@ android {
         applicationId = "com.stopapps.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.6.3"
+        versionCode = 13
+        versionName = "1.6.4"
 
         // Keep only English strings: drops all other locales' resources.
         resourceConfigurations += "en"

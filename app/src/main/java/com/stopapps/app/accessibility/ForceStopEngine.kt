@@ -438,6 +438,7 @@ class ForceStopEngine(private val appContext: Context) {
             stage = Stage.WAIT_FORCE_STOP
             attemptSignal = CompletableDeferred()
             openAppDetails(pkg)
+            val poller = scope.launch { pollAttempt(pkg, generation) }
             val signal = try {
                 withTimeout(AutomationPolicy.PACKAGE_TIMEOUT_MS) {
                     attemptSignal!!.await()
@@ -445,8 +446,10 @@ class ForceStopEngine(private val appContext: Context) {
             } catch (_: TimeoutCancellationException) {
                 AttemptSignal.TIMEOUT
             } catch (_: CancellationException) {
+                poller.cancel()
                 return Attempt(PackageOutcome.FAILED)
             }
+            poller.cancel()
             if (signal == AttemptSignal.FORCE_STOP_DISABLED) invalid = true
             if (signal == AttemptSignal.SERVICE_LOST) {
                 // The accessibility service was torn down mid-attempt
@@ -489,6 +492,123 @@ class ForceStopEngine(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    /**
+     * Polls the active window while an attempt is in flight and feeds
+     * the same handlers the event path uses. Events alone are racy:
+     * the first event after opening App info can come from the previous
+     * screen, and content-changed floods can be deduplicated away.
+     * Polling makes each attempt deterministic. FORCE_STOP_MISSING is
+     * only completed on sustained evidence: the target app's App-info
+     * screen is visible (its label is on screen) yet no Force-stop
+     * button exists for over [MISSING_EVIDENCE_MS].
+     */
+    private suspend fun pollAttempt(pkg: String, generation: Int) {
+        val label = appLabel(pkg)
+        var missingSinceMs = 0L
+        while (running && generation == runGeneration &&
+            attemptSignal?.isCompleted == false
+        ) {
+            delay(if (turbo) 100L else 200L)
+            if (!running || generation != runGeneration) return
+            val service = StopAccessService.instance ?: continue
+            val root = try {
+                service.rootInActiveWindow
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            try {
+                val rootPkg = root.packageName?.toString() ?: ""
+                if (!isSettingsHost(rootPkg)) continue
+                when (stage) {
+                    Stage.WAIT_FORCE_STOP -> {
+                        val button = findForceStopButton(root, rootPkg)
+                        if (button != null) {
+                            missingSinceMs = 0L
+                            handleForceStopWindow(root, rootPkg)
+                        } else if (label.isNotEmpty() &&
+                            treeContainsExactText(root, label)
+                        ) {
+                            val now = System.currentTimeMillis()
+                            if (missingSinceMs == 0L) missingSinceMs = now
+                            if (now - missingSinceMs >= MISSING_EVIDENCE_MS) {
+                                completeAttempt(
+                                    AttemptSignal.FORCE_STOP_MISSING
+                                )
+                                return
+                            }
+                        } else {
+                            missingSinceMs = 0L
+                        }
+                    }
+                    Stage.WAIT_CONFIRM -> handleConfirmWindow(root)
+                    Stage.IDLE -> Unit
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { root.recycle() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun appLabel(pkg: String): String = try {
+        val ai = appContext.packageManager.getApplicationInfo(pkg, 0)
+        appContext.packageManager.getApplicationLabel(ai).toString()
+    } catch (_: Exception) {
+        ""
+    }
+
+    /** True when any node text indicates a delete-app-data dialog. */
+    private fun treeContainsDeleteDataText(
+        node: AccessibilityNodeInfo,
+        budget: IntArray = intArrayOf(MAX_NODE_VISITS)
+    ): Boolean {
+        if (budget[0]-- <= 0) return false
+        try {
+            val t = ((node.text?.toString() ?: "") + " " +
+                (node.contentDescription?.toString() ?: "")).lowercase()
+            if ("delete app data" in t || "permanently deleted" in t ||
+                "clear storage" in t || "erase all data" in t
+            ) return true
+            for (i in 0 until node.childCount) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (treeContainsDeleteDataText(child, budget)) return true
+            }
+        } catch (_: Exception) {
+        }
+        return false
+    }
+
+    /** Bounded exact-text search over the node tree. */
+    private fun treeContainsExactText(
+        node: AccessibilityNodeInfo,
+        text: String,
+        budget: IntArray = intArrayOf(MAX_NODE_VISITS)
+    ): Boolean {
+        if (budget[0]-- <= 0) return false
+        try {
+            if (node.text?.toString()?.trim()
+                    .equals(text.trim(), ignoreCase = true)
+            ) return true
+            if (node.contentDescription?.toString()?.trim()
+                    .equals(text.trim(), ignoreCase = true)
+            ) return true
+            for (i in 0 until node.childCount) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (treeContainsExactText(child, text, budget)) return true
+            }
+        } catch (_: Exception) {
+        }
+        return false
     }
 
     private fun openAppDetails(pkg: String) {
@@ -581,7 +701,16 @@ class ForceStopEngine(private val appContext: Context) {
         val service = StopAccessService.instance ?: return
         val button = findForceStopButton(root, eventPkg)
         if (button == null) {
-            completeAttempt(AttemptSignal.FORCE_STOP_MISSING)
+            // Transient window (previous screen, still loading, dialog
+            // dismissing): no button here does NOT mean the button is
+            // missing. Completing the attempt now was the bug where
+            // every app reported FAILED while actually being stopped:
+            // the first event after opening App info often comes from a
+            // window without the button, the attempt completed as
+            // missing, and the real clicks landed afterwards into a
+            // dead signal. Wait for later events / the attempt poller;
+            // only sustained App-info evidence without a button (see
+            // pollAttempt) or the watchdog ends the attempt.
             return
         }
         // Like the reference (p2/e): the window is marked handled as soon as
@@ -628,6 +757,16 @@ class ForceStopEngine(private val appContext: Context) {
 
     private fun handleConfirmWindow(root: AccessibilityNodeInfo) {
         if (stage != Stage.WAIT_CONFIRM) return
+        // Never confirm a delete-app-data dialog: its positive button
+        // (DELETE) shares android:id/button1 with the force-stop OK.
+        if (treeContainsDeleteDataText(root)) {
+            try {
+                StopAccessService.instance?.pressBack()
+            } catch (_: Exception) {
+            }
+            completeAttempt(AttemptSignal.CONFIRM_CLICK_FAILED)
+            return
+        }
         val ok = findConfirmButton(root)
         if (ok == null) {
             return
@@ -940,5 +1079,11 @@ class ForceStopEngine(private val appContext: Context) {
          * trees, where it keeps the main-thread event callback short.
          */
         private const val MAX_NODE_VISITS = 800
+
+        /**
+         * How long the target's App-info screen must be visible without
+         * a Force-stop button before the attempt completes as missing.
+         */
+        private const val MISSING_EVIDENCE_MS = 2500L
     }
 }

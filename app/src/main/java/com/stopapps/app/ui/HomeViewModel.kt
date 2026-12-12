@@ -77,6 +77,17 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private val _a11yState = MutableStateFlow(AccessibilityState.DISABLED)
     val a11yState: StateFlow<AccessibilityState> = _a11yState.asStateFlow()
 
+    /**
+     * "Service stopped" banner visibility, with a grace period: right
+     * after enabling (or a system rebind) enabled-but-not-connected is
+     * normal for a few seconds and must not flash a scary banner.
+     */
+    private val _showServiceStoppedBanner = MutableStateFlow(false)
+    val showServiceStoppedBanner: StateFlow<Boolean> =
+        _showServiceStoppedBanner.asStateFlow()
+
+    private var a11yNotConnectedSinceMs = 0L
+
     /** True when the phone exempts us from battery optimization. */
     private val _batteryExempt = MutableStateFlow(false)
     val batteryExempt: StateFlow<Boolean> = _batteryExempt.asStateFlow()
@@ -168,6 +179,15 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val state = withContext(Dispatchers.IO) { StopAccessService.state(app) }
         _a11yState.value = state
         _a11yEnabled.value = state == AccessibilityState.CONNECTED
+        val now = android.os.SystemClock.uptimeMillis()
+        if (state == AccessibilityState.ENABLED_NOT_CONNECTED) {
+            if (a11yNotConnectedSinceMs == 0L) a11yNotConnectedSinceMs = now
+            _showServiceStoppedBanner.value =
+                now - a11yNotConnectedSinceMs >= 4000L
+        } else {
+            a11yNotConnectedSinceMs = 0L
+            _showServiceStoppedBanner.value = false
+        }
         _batteryExempt.value = withContext(Dispatchers.IO) {
             try {
                 val pm = app.getSystemService(android.content.Context.POWER_SERVICE)
@@ -318,14 +338,20 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<StopApps>()
         val intent = android.content.Intent(
             android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        ).addFlags(
+            android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
         try {
             app.startActivity(intent)
         } catch (_: Exception) {
             try {
                 app.startActivity(
                     android.content.Intent(android.provider.Settings.ACTION_SETTINGS)
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .addFlags(
+                android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+            )
                 )
             } catch (_: Exception) {
             }

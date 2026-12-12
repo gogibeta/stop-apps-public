@@ -109,6 +109,7 @@ fun HomeScreen(
     val hasUsage by vm.hasUsageAccess.collectAsState()
     val a11y by vm.a11yEnabled.collectAsState()
     val a11yState by vm.a11yState.collectAsState()
+    val showServiceStoppedBanner by vm.showServiceStoppedBanner.collectAsState()
     val batteryExempt by vm.batteryExempt.collectAsState()
     val query by vm.query.collectAsState()
     val lastSummary by vm.lastSummary.collectAsState()
@@ -119,7 +120,10 @@ fun HomeScreen(
         try {
             context.startActivity(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
                 }
             )
         } catch (_: Exception) {
@@ -210,9 +214,7 @@ fun HomeScreen(
                 item { RamCard(ram = ram) }
 
                 // ---- service stopped by the phone: recovery banner ----
-                if (a11yState ==
-                    com.stopapps.app.accessibility.AccessibilityState.ENABLED_NOT_CONNECTED
-                ) {
+                if (showServiceStoppedBanner) {
                     item { Spacer(Modifier.height(16.dp)) }
                     item {
                         ServiceStoppedCard(onReEnable = { showDisclosure = true })
@@ -373,7 +375,10 @@ fun HomeScreen(
                                 try {
                                     context.startActivity(
                                         Intent(Intent.ACTION_VIEW, Uri.parse(AppLinks.PRIVACY_POLICY_URL))
-                                            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                            .apply { addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    ) }
                                     )
                                 } catch (_: Exception) {
                                 }
@@ -916,10 +921,12 @@ private fun ResultCard(summary: RunSummary, onDismiss: () -> Unit) {
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 ResultStat("${summary.stopped}", stringResource(R.string.result_stopped))
-                ResultStat(
-                    "≈${formatBytes(summary.ramFreedBytes)}",
-                    stringResource(R.string.result_ram_change)
-                )
+                if (summary.stopped > 0) {
+                    ResultStat(
+                        "≈${formatBytes(summary.ramFreedBytes)}",
+                        stringResource(R.string.result_ram_change)
+                    )
+                }
                 ResultStat("${summary.durationMs / 1000}s", stringResource(R.string.result_time))
             }
             if (summary.failed > 0 || summary.skipped > 0) {
